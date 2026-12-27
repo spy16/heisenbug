@@ -1,6 +1,7 @@
-// Validates every case and writes cases.json, the one file the game loads.
+// Validates every case and writes cases.json, which the web game loads, and index.md,
+// a list without spoilers for people and for the skill.
 //   node build.mjs           validate and write
-//   node build.mjs --check   validate, and fail if cases.json is out of date
+//   node build.mjs --check   validate, and fail if a written file is out of date
 //   node build.mjs <file>…   validate only these files, write nothing
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -114,11 +115,19 @@ if (broken) {
 console.log(`${files.length} cases, all valid`);
 
 if (!named.length) {
-  const text = `${JSON.stringify({ version: 1, categories: names, cases })}\n`;
-  const target = join(root, "cases.json");
-  if (!args.includes("--check")) writeFileSync(target, text);
-  else if (!existsSync(target) || readFileSync(target, "utf8") !== text) {
-    console.error("cases.json is out of date: run `npm run build`");
-    process.exit(1);
+  const rows = [...cases]
+    .sort((a, b) => DIFFICULTIES.indexOf(a.difficulty) - DIFFICULTIES.indexOf(b.difficulty) || a.id.localeCompare(b.id))
+    .map((c) => `| ${c.category}/${c.id}.toml | ${c.title} | ${c.difficulty} | ${c.tags.join(", ")} |`);
+  const written = {
+    "cases.json": `${JSON.stringify({ version: 1, categories: names, cases })}\n`,
+    "index.md": `# ${cases.length} cases\n\nThis list has no spoilers. The files it names give the answers away.\n\n| File | Title | Difficulty | Tags |\n| --- | --- | --- | --- |\n${rows.join("\n")}\n`,
+  };
+  for (const [name, text] of Object.entries(written)) {
+    const target = join(root, name);
+    if (!args.includes("--check")) writeFileSync(target, text);
+    else if (!existsSync(target) || readFileSync(target, "utf8") !== text) {
+      console.error(`${name} is out of date: run \`npm run build\``);
+      process.exitCode = 1;
+    }
   }
 }

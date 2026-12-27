@@ -86,7 +86,8 @@ export function Home({ library: { cases, categories }, saved, hasKey, onPlay, on
       {group("Played", done)}
       {!shown.length && <p class="empty">No incident matches all of these. Drop a filter.</p>}
       <footer>
-        Cases come from a <a href="https://github.com/spy16/heisenbug-cases" target="_blank" rel="noreferrer">public library</a>. It gives the answers away.
+        No API key? <a href="https://github.com/spy16/heisenbug#play-in-your-own-ai-assistant" target="_blank" rel="noreferrer">Play inside your own AI assistant</a>.
+        The code and cases are <a href="https://github.com/spy16/heisenbug" target="_blank" rel="noreferrer">on GitHub</a>, answers included.
       </footer>
     </div>
   );

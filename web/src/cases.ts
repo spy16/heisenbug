@@ -2,8 +2,8 @@ import type { Case, Difficulty, Library } from "./types";
 
 /** The public library. The second address is a mirror of the same file. */
 const SOURCES = [
-  "https://raw.githubusercontent.com/spy16/heisenbug-cases/main/cases.json",
-  "https://cdn.jsdelivr.net/gh/spy16/heisenbug-cases@main/cases.json",
+  "https://raw.githubusercontent.com/spy16/heisenbug/main/cases/cases.json",
+  "https://cdn.jsdelivr.net/gh/spy16/heisenbug@main/cases/cases.json",
 ];
 const CACHE = "heisenbug-cases";
 

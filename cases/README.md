@@ -1,16 +1,14 @@
-# heisenbug cases
+# Cases
 
-Production incidents to debug, played at [heisenbug.spy16.in](https://heisenbug.spy16.in).
+**The case files give the answers away.** Play first, read later. [index.md](index.md) lists them without spoilers.
 
-**Every file here gives the answer away.** Play first, read later.
-
-The game loads `cases.json` from `main`, so a merged case is playable within minutes.
+The game and the skill read this folder from `main`, so a merged case is playable within minutes.
 
 ## Add or improve a case
 
-1. Write `<category>/<id>.toml`, using any existing case as the template. A new category is just a new folder, such as `security/`, and tags are free-form: both appear in the game by themselves. `categories.json` holds a nicer display name if one is needed.
-2. Run `npm install` once, then `npm run build`. It validates every case and rewrites `cases.json`.
-3. Commit both files and open a pull request.
+1. Write `<category>/<id>.toml`, using an existing case as the template. A new category is just a new folder, such as `security/`, and tags are free-form: both appear in the game by themselves. `categories.json` holds a nicer display name if one is needed.
+2. In this folder, run `npm install` once, then `npm run build`. It validates every case and rewrites `cases.json` and `index.md`.
+3. Commit all three files and open a pull request.
 
 Top-level keys such as `hints` must come before the first `[table]`: that is how TOML works.
 
