@@ -43,14 +43,15 @@ export function transcript(c: Case, log: Entry[]): string[] {
   return log.flatMap((e): string[] => {
     switch (e.k) {
       case "you": return [`PLAYER${e.mode === "solve" ? " (answer)" : e.mode === "duck" ? " (to the duck)" : ""}: ${e.text}`];
-      case "say": return [`${e.who.toUpperCase()}: ${e.text}`];
+      case "say":
+      case "senior": return [`${e.who.toUpperCase()}: ${e.text}`];
       case "duck": return [`DUCK: ${e.text}`];
       case "hint": return [`HINT: ${e.text}`];
       case "grade": return [`GRADER: ${e.text}`];
       case "nofile": return [`KIT: Nothing available for: ${e.items.join("; ")}`];
       case "shell": {
         const ev = c.evidence.find((x) => x.id === e.id);
-        return ev ? [`KIT ran "${ev.title}":\n$ ${ev.command}\n${ev.output.trimEnd()}`] : [];
+        return ev ? [`${(e.by ?? "Kit").toUpperCase()} ran "${ev.title}":\n$ ${ev.command}\n${ev.output.trimEnd()}`] : [];
       }
       default: return [];
     }

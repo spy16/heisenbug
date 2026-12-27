@@ -78,6 +78,9 @@ never looked at, and 10 for breaching the SLA plus 1 per minute after that (30 a
 most). Harder cases multiply the score into more XP. The clock stops while the
 model is thinking. You can leave at any time and resume later.
 
+Stuck on the web version? Give up, and a senior engineer joins and debugs the case
+in front of you, step by step. That replay is built from the case file, not by AI.
+
 ## Write a case
 
 See [heisenbug-cases](https://github.com/spy16/heisenbug-cases) (spoilers!). To

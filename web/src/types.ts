@@ -54,7 +54,9 @@ export type FixGrade = "good" | "partial" | "harmful" | "wrong" | "missing";
 export type Entry =
   | { k: "you"; text: string; mode?: "solve" | "duck" }
   | { k: "say"; who: string; text: string }
-  | { k: "shell"; id: string }
+  /** `by` is the senior engineer, once the incident is handed over. Otherwise Kit ran it. */
+  | { k: "shell"; id: string; by?: string }
+  | { k: "senior"; who: string; text: string }
   | { k: "nofile"; items: string[] }
   | { k: "duck"; text: string }
   | { k: "hint"; text: string; cost: number }
@@ -84,6 +86,8 @@ export interface Game {
   fix: FixGrade;
   beats: number;
   review?: Review;
+  /** After giving up: what the senior engineer has yet to show. */
+  replay?: { who: string; steps: Entry[][] };
   /** Where in the log the debrief sits. */
   debriefAt?: number;
 }

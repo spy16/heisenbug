@@ -180,4 +180,3 @@ aside { display: none; }
 .error { color: var(--bad); }
 .promise { background: var(--panel); border-radius: 12px; padding: .5rem 1rem 1rem; font-size: .92rem; display: grid; gap: .5rem; }
 .details { display: grid; gap: .4rem; font-size: .95rem; }
-.details .danger { margin-top: 1rem; justify-self: start; }

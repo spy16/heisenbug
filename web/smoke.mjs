@@ -75,7 +75,21 @@ const debrief = await page.locator(".debrief").innerText();
 for (const text of ["100/100", "300 XP", "THE CAUSE", "WELL DONE", "Look first."]) assert.ok(debrief.replace(/\s*\/\s*/, "/").includes(text), `debrief shows ${text}`);
 const wide = await page.locator(".debrief").evaluate((d) => [...d.querySelectorAll("li, p")].filter((e) => e.getBoundingClientRect().right > d.getBoundingClientRect().right).length);
 assert.equal(wide, 0, "long words wrap inside the debrief");
+
+// Giving up hands the incident to a senior engineer, who needs no AI.
+await page.getByRole("button", { name: "Play it again" }).click();
+await page.getByRole("button", { name: "Give up" }).click();
+await page.getByRole("button", { name: "Hand it over" }).click();
+await page.getByText("joined the incident").waitFor();
+await page.getByRole("button", { name: "Next step" }).click();
+await page.getByRole("button", { name: "Next step" }).click();
+await page.getByText("resolved the incident").waitFor();
+assert.equal(await page.locator(".term").count(), 2, "the senior runs every key check");
+assert.ok((await gap()) < 5, "the thread follows the senior");
 assert.equal(calls.site, loaded, "nothing is fetched from the site once it has loaded");
+await page.reload();
+await page.getByRole("button", { name: "See the debrief" }).click();
+await page.getByText("Incident handed over").waitFor();
 assert.deepEqual(problems, []);
 await browser.close();
 console.log("smoke test passed");
