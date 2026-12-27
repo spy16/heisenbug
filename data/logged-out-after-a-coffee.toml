@@ -1,0 +1,305 @@
+id = "logged-out-after-a-coffee"
+title = "Get a coffee, come back, and you're logged out"
+category = "data"
+difficulty = "easy"
+tags = ["redis", "sessions", "login", "web", "performance"]
+hints = [
+  "The cookie is still good for two weeks. Check whether the other half of the session, the one on the server, is still there.",
+  "Redis threw the sessions away before their time. It counts how often it does that, and it has a rule for whom to pick.",
+  "Look at what else lives in this Redis, how much of it there is, and since when.",
+]
+
+[ticket]
+from = "Leonie, accounts team"
+body = "Customers keep getting logged out of our travel site. It isn't everyone: if you keep clicking you're fine, but leave the tab alone for ten minutes or so and you're back at the login page. A login should last two weeks! We didn't release anything."
+
+[impact]
+summary = "People who compare hotels or fill in long passenger forms lose their session, and often the booking."
+sla_minutes = 20
+metrics = [
+  { label = "Repeated logins since Tuesday", start = 214000, per_minute = 96 },
+  { label = "Abandoned bookings", start = 5120, per_minute = 4 },
+  { label = "Support tickets", start = 731, per_minute = 1.2 },
+]
+beats = [
+  { minute = 4, from = "Support desk", text = "A family of six had to type in all their passport numbers three times. They booked somewhere else." },
+  { minute = 9, from = "Head of booking", text = "Conversion is down 11% since Tuesday. Is this the login thing or something else?" },
+  { minute = 15, from = "Leonie, accounts team", text = "Someone suggests we make the login last 90 days, just to be safe. Should I do that?" },
+]
+
+[client]
+persona = "a friendly backend developer who owns the login service and treats Redis as a box that simply works"
+environment = "Login service on Kubernetes (6 pods). Sessions are kept in redis-shared-1, a single Redis 7.2 server on its own VM with 16 GB of RAM. The browser holds a cookie with the session id."
+knows = [
+  "The first complaints came in on Tuesday afternoon. Before that it had worked for years.",
+  "The last release of the login service was three weeks ago.",
+  "Sessions are stored with a lifetime of 14 days, and every request sets it back to 14 days.",
+  "It is worse during the day. At night hardly anybody complains, even people who were away for twenty minutes.",
+  "Several teams use redis-shared-1. You don't keep track of who puts what in there.",
+  "The hotel pages team made their pages twice as fast this week. Everybody is happy about that.",
+  "Redis answers quickly and has not been down.",
+]
+
+[[evidence]]
+id = "login-log"
+title = "Login service log"
+command = "kubectl logs -l app=login --since=2m | grep SessionFilter | tail -4"
+asks = ["login service logs", "application logs", "why is the user logged out", "session not found", "what does the app see", "auth logs", "exact error"]
+role = "supporting"
+note = "The cookie is valid and the service asks Redis for the right key. Redis says it doesn't exist. The session is missing on the server, not rejected."
+output = '''
+10:38:12 INFO  SessionFilter GET /booking/passengers sid=5f0c81d2 cookie=valid issued=2025-06-12T10:11:40 redis=nil -> 302 /login
+10:38:14 INFO  SessionFilter GET /account sid=c97a04be cookie=valid issued=2025-06-12T08:52:03 redis=nil -> 302 /login
+10:38:15 INFO  SessionFilter GET /booking/payment sid=20e6b7f1 cookie=valid issued=2025-06-12T10:19:26 redis=nil -> 302 /login
+10:38:19 INFO  SessionFilter GET /search sid=e1d3590c cookie=valid issued=2025-06-11T17:30:08 redis=nil -> 302 /login
+'''
+
+[[evidence]]
+id = "one-session"
+title = "Following one test session in Redis"
+command = "while sleep 120; do echo \"$(date +%T) ttl=$(redis-cli TTL sess:77ab19e4) idle=$(redis-cli OBJECT IDLETIME sess:77ab19e4)\"; done"
+asks = ["ttl of a session", "watch a session key", "does the session expire", "log in and wait", "reproduce it", "check one session key", "object idletime"]
+role = "key"
+note = "The key had almost 14 days to live and disappeared after about nine minutes without use. It did not expire. Something removed it. (-2 means there is no such key.)"
+output = '''
+10:19:04 ttl=1209597 idle=3
+10:21:04 ttl=1209477 idle=123
+10:23:04 ttl=1209357 idle=243
+10:25:04 ttl=1209237 idle=363
+10:27:04 ttl=1209117 idle=483
+10:29:04 ttl=-2 idle=
+'''
+
+[[evidence]]
+id = "redis-memory"
+title = "Redis memory"
+command = "redis-cli INFO memory | egrep '^(used_memory_human|used_memory_rss_human|used_memory_peak_human|maxmemory|mem_fragmentation_ratio|mem_allocator)'"
+asks = ["info memory", "redis memory usage", "is redis full", "maxmemory", "how much memory does redis use"]
+role = "key"
+note = "Redis is filled to its limit of 4 GB. From here on each new key pushes out another one."
+output = '''
+used_memory_human:4.00G
+used_memory_rss_human:4.17G
+used_memory_peak_human:4.00G
+maxmemory:4294967296
+maxmemory_human:4.00G
+maxmemory_policy:allkeys-lru
+mem_fragmentation_ratio:1.04
+mem_allocator:jemalloc-5.3.0
+'''
+
+[[evidence]]
+id = "redis-stats"
+title = "Redis counters, ten seconds apart"
+command = "for i in 1 2; do date +%T; redis-cli INFO stats | egrep '^(expired_keys|evicted_keys|keyspace_hits|keyspace_misses|instantaneous_ops_per_sec|rejected_connections)'; sleep 10; done"
+asks = ["info stats", "evicted keys", "expired keys", "hit rate", "redis metrics", "redis statistics", "are keys being evicted"]
+role = "key"
+note = "evicted_keys rises by about 150 a second. An expired key reached the end of its life. An evicted key was thrown out early to make room."
+output = '''
+10:40:02
+instantaneous_ops_per_sec:3874
+rejected_connections:0
+expired_keys:88120417
+evicted_keys:15912406
+keyspace_hits:9120418822
+keyspace_misses:611204518
+10:40:12
+instantaneous_ops_per_sec:3911
+rejected_connections:0
+expired_keys:88120781
+evicted_keys:15913903
+keyspace_hits:9120451207
+keyspace_misses:611206230
+'''
+
+[[evidence]]
+id = "redis-config"
+title = "Redis settings"
+command = "redis-cli CONFIG GET 'maxmemory*'; redis-cli CONFIG GET save; redis-cli CONFIG GET timeout"
+asks = ["redis config", "eviction policy", "maxmemory-policy", "config get", "redis settings", "redis.conf"]
+role = "key"
+note = "allkeys-lru lets Redis drop any key, starting with those that were not used for longest. That is right for a cache and wrong for sessions. It did no harm while the memory was never full."
+output = '''
+maxmemory-samples
+5
+maxmemory-policy
+allkeys-lru
+maxmemory-clients
+0
+maxmemory-eviction-tenacity
+10
+maxmemory
+4294967296
+save
+3600 1 300 100 60 10000
+timeout
+0
+'''
+
+[[evidence]]
+id = "keys-by-prefix"
+title = "Keys in Redis, grouped by prefix"
+command = "redis-cli --scan | cut -d: -f1 | sort | uniq -c | sort -rn; for k in page:hotel:418822:de:EUR sess:0b64f2a7 suggest:en:lis rate:203.0.113.77; do echo \"$k $(redis-cli MEMORY USAGE $k) bytes\"; done"
+asks = ["what is in redis", "biggest keys", "bigkeys", "how many sessions", "who uses the memory", "keys by prefix", "dbsize", "what else is stored there"]
+role = "key"
+note = "86,412 hotel pages of about 49 KB make up 4.25 GB, nearly everything. Of some 400,000 sessions only 6,137 are left: those used in the past few minutes."
+output = '''
+  86412 page
+   6137 sess
+   2211 rate
+   1904 suggest
+
+page:hotel:418822:de:EUR 49240 bytes
+sess:0b64f2a7 600 bytes
+suggest:en:lis 5208 bytes
+rate:203.0.113.77 120 bytes
+'''
+
+[[evidence]]
+id = "history"
+title = "Redis memory and session count this week"
+command = "redis_memory_used_bytes, redis_evicted_keys_total (rate) and count of sess:* keys, one value every few hours"
+asks = ["memory over time", "when did it start", "redis graphs", "sessions over time", "history", "what happened on tuesday"]
+role = "supporting"
+note = "Flat for days, then full within a quarter of an hour on Tuesday after 14:30. The number of sessions collapses at the same time. At night fewer keys come in, so sessions survive longer."
+output = '''
+time               used_memory   evicted/s    sessions
+Mon 09 Jun 12:00       0.61 GB           0     409 800
+Tue 10 Jun 12:00       0.61 GB           0     411 200
+Tue 10 Jun 14:30       0.62 GB           0     411 900
+Tue 10 Jun 14:45       4.00 GB         162      11 300
+Tue 10 Jun 20:00       4.00 GB         139       6 900
+Wed 11 Jun 03:00       4.00 GB          38       2 100
+Wed 11 Jun 12:00       4.00 GB         153       6 200
+Thu 12 Jun 03:00       4.00 GB          37       2 000
+Thu 12 Jun 10:40       4.00 GB         150       6 100
+'''
+
+[[evidence]]
+id = "changes"
+title = "Releases this week, all teams"
+command = "deployctl history --all --since 2025-06-09"
+asks = ["what changed", "recent deploys", "who released something on tuesday", "release history", "changes by other teams"]
+role = "supporting"
+note = "The login team is right that it released nothing. The hotel pages release fits the start to the minute."
+output = '''
+2025-06-09 10:20  search        v88.1   ranking weights
+2025-06-10 09:05  payments      v31.4   new bank logo
+2025-06-10 14:31  hotel-pages   v12.0   store rendered pages, p50 640 ms -> 290 ms
+2025-06-11 16:40  mailer        v7.7    typo in confirmation mail
+'''
+
+[[evidence]]
+id = "hotel-pages"
+title = "Settings of the hotel pages service"
+command = "kubectl get configmap hotel-pages -o yaml | grep -A6 '^data'"
+asks = ["hotel pages config", "where do they store pages", "page cache settings", "which redis does it use", "what did the hotel team change"]
+role = "supporting"
+note = "It writes to the same Redis as the sessions and keeps each page for a day. At about 140 new pages a second the 4 GB are replaced roughly every nine minutes."
+output = '''
+data:
+  PAGE_STORE: redis
+  PAGE_STORE_URL: redis://redis-shared-1:6379/0
+  PAGE_STORE_KEY: page:hotel:{id}:{lang}:{currency}
+  PAGE_STORE_TTL_SECONDS: "86400"
+  PAGE_STORE_ENABLED: "true"
+'''
+
+[[evidence]]
+id = "login-settings"
+title = "Session settings of the login service"
+command = "kubectl get configmap login -o yaml | grep -A8 '^data'; kubectl get secret login-cookie-key -o jsonpath='{.metadata.creationTimestamp}'"
+asks = ["session lifetime", "session timeout setting", "cookie settings", "login config", "cookie max age", "was the signing key changed", "sliding expiration"]
+role = "red_herring"
+note = "Both the cookie and the key get 14 days, renewed on each request, and the signing key is old. The service does what it should."
+output = '''
+data:
+  SESSION_STORE_URL: redis://redis-shared-1:6379/0
+  SESSION_TTL_SECONDS: "1209600"
+  SESSION_SLIDING: "true"
+  COOKIE_NAME: sid
+  COOKIE_MAX_AGE_SECONDS: "1209600"
+  COOKIE_SAMESITE: lax
+2024-11-18T09:12:44Z
+'''
+
+[[evidence]]
+id = "redis-log"
+title = "Redis log and uptime"
+command = "redis-cli INFO server | egrep '^(redis_version|uptime_in_days)'; tail -5 /var/log/redis/redis-server.log"
+asks = ["redis logs", "did redis restart", "redis uptime", "was there a failover", "redis errors", "redis crash"]
+role = "red_herring"
+note = "No restart and no errors. Redis does not write a line when it throws keys away, so the log looks perfect."
+output = '''
+redis_version:7.2.5
+uptime_in_days:97
+812:M 12 Jun 2025 10:38:51.077 * 10000 changes in 60 seconds. Saving...
+812:M 12 Jun 2025 10:38:51.163 * Background saving started by pid 40218
+40218:C 12 Jun 2025 10:39:24.480 * DB saved on disk
+40218:C 12 Jun 2025 10:39:24.502 * Fork CoW for RDB: current 141 MB, peak 141 MB, average 74 MB
+812:M 12 Jun 2025 10:39:24.571 * Background saving terminated with success
+'''
+
+[[evidence]]
+id = "login-pods"
+title = "Pods of the login service"
+command = "kubectl get pods -l app=login; kubectl top pods -l app=login"
+asks = ["are the pods restarting", "login service cpu", "pod status", "kubectl get pods", "is the login service healthy"]
+role = "red_herring"
+note = "No restarts and little load. Sessions are not kept in the pods, so a restart would not log anyone out."
+output = '''
+NAME                     READY   STATUS    RESTARTS   AGE
+login-6d9f7c5b8c-2xkqp   1/1     Running   0          22d
+login-6d9f7c5b8c-7hm4z   1/1     Running   0          22d
+login-6d9f7c5b8c-c9wtd   1/1     Running   0          22d
+login-6d9f7c5b8c-kk8vr   1/1     Running   0          22d
+login-6d9f7c5b8c-pz5ns   1/1     Running   0          22d
+login-6d9f7c5b8c-w4j6f   1/1     Running   0          22d
+NAME                     CPU(cores)   MEMORY(bytes)
+login-6d9f7c5b8c-2xkqp   61m          412Mi
+login-6d9f7c5b8c-7hm4z   58m          405Mi
+login-6d9f7c5b8c-c9wtd   63m          418Mi
+login-6d9f7c5b8c-kk8vr   60m          409Mi
+login-6d9f7c5b8c-pz5ns   57m          411Mi
+login-6d9f7c5b8c-w4j6f   62m          416Mi
+'''
+
+[[evidence]]
+id = "redis-host"
+title = "Load and memory of the Redis VM"
+command = "ssh redis-shared-1 'uptime; free -m; dmesg -T | grep -i oom | tail -2; redis-cli --latency-history -i 5 | head -2'"
+asks = ["redis server cpu", "free memory on the vm", "is the host overloaded", "redis latency", "oom killer", "redis slow"]
+role = "red_herring"
+note = "The VM has 11 GB available, and Redis is quick. The limit that matters is the one Redis sets for itself."
+output = '''
+ 10:41:20 up 97 days,  2:14,  1 user,  load average: 0.61, 0.58, 0.60
+               total        used        free      shared  buff/cache   available
+Mem:           15988        4611        8702           1        2675       11076
+Swap:              0           0           0
+min: 0, max: 2, avg: 0.21 (482 samples) -- 5.01 seconds range
+min: 0, max: 1, avg: 0.20 (484 samples) -- 5.01 seconds range
+'''
+
+[truth]
+root_cause = "Since Tuesday the hotel pages service stores rendered pages in the same Redis that holds the login sessions. They fill its 4 GB, and with maxmemory-policy allkeys-lru Redis makes room by evicting the keys that were idle the longest. About 4 GB of pages come in every nine minutes, so a session that isn't used for about that long is deleted, whatever its 14 day lifetime says."
+chain = [
+  "On Tuesday at 14:31 hotel-pages v12.0 began to store pages of 49 KB in redis-shared-1, about 140 new ones per second during the day.",
+  "Memory rose from 0.6 GB to the 4 GB limit within a quarter of an hour and has stayed there.",
+  "The policy allkeys-lru treats sessions and pages alike and evicts what was idle for longest.",
+  "The whole memory turns over in about nine minutes. Active users keep their session fresh, and those who pause lose it.",
+  "At night fewer pages come in, so the same pause is harmless.",
+]
+fixes = [
+  "Turn the page store off (PAGE_STORE_ENABLED) or point it at a Redis of its own. New logins then last again. Sessions already evicted are gone.",
+  "Keep data you can't lose apart from data you can: sessions in an instance with noeviction and an alert on memory, caches in another one with allkeys-lru.",
+  "As a stopgap, maxmemory-policy volatile-ttl evicts the keys closest to expiry first. Pages live one day and sessions 14, so the pages go first.",
+  "Alert on evicted_keys for any Redis that is not purely a cache.",
+]
+bad_fixes = [
+  { fix = "Make sessions last 90 days", why = "eviction ignores how long a key still has to live. They would vanish after the same nine minutes" },
+  { fix = "Switch to volatile-lru", why = "it only spares keys without a lifetime. Sessions have one, so they stay candidates" },
+  { fix = "Switch to noeviction and leave everything else as it is", why = "with the memory full, every write fails with an OOM error, and then nobody can log in" },
+  { fix = "Raise maxmemory to 8 GB", why = "it only doubles the pause people can take. The pages fill the new space within minutes" },
+]
+lesson = "A TTL says how long a key may live, not how long it will. In a full Redis the eviction policy decides, and it doesn't know which keys matter to you."
+spoilers = ["evict", "lru", "maxmemory", "memory is full", "cache", "ran out of memory", "same redis"]

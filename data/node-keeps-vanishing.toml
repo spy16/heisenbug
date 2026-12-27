@@ -89,7 +89,7 @@ output = '''
 id = "db3-load"
 title = "Load and stalls on db-3"
 command = "ssh db-3 'uptime; journalctl -u scylla-server --since 13:00 | grep -c \"Reactor stalled\"'"
-asks = ["is db-3 overloaded", "reactor stalls", "cpu on db-3", "long pauses", "load on the node"]
+asks = ["is db-3 overloaded", "reactor stalls", "cpu on db-3", "long pauses", "load on the node", "uptime", "did the server reboot"]
 role = "red_herring"
 note = "Overload and reactor stalls are the usual reasons for a flapping Scylla node. There are none here."
 output = '''
@@ -154,7 +154,7 @@ Aggregator ID: 1
 id = "nic"
 title = "Error counters for each port on db-3"
 command = "ssh db-3 'for i in ens1f0 ens1f1; do echo == $i; ethtool -S $i | egrep \"rx_crc|rx_packets_phy|symbol_err\"; done'"
-asks = ["ethtool", "nic errors", "crc errors", "interface counters", "ip -s link", "check the cable"]
+asks = ["ethtool", "nic errors", "crc errors", "nic counters by type", "hardware counters", "check the cable"]
 role = "key"
 note = "ens1f1 received 48 million damaged frames and ens1f0 none. A bad cable or optic on that link destroys frames while the link stays up."
 output = '''
@@ -182,6 +182,164 @@ System time     : 0.000010377 seconds fast of NTP time
 System time     : 0.000003018 seconds slow of NTP time
 System time     : 0.000015502 seconds fast of NTP time
 System time     : 0.000009940 seconds slow of NTP time
+'''
+
+[[evidence]]
+id = "nic-stats"
+title = "Interface statistics on db-3"
+command = "ssh db-3 'for n in 1 2; do date +%T; ip -s link show ens1f0; ip -s link show ens1f1; sleep 10; done'"
+asks = ["ip -s link", "ifconfig", "interface errors", "dropped packets on the interface", "rx errors", "network interface statistics"]
+role = "supporting"
+note = "One of the two interfaces counts receive errors and is still adding about 200 a second. The state is UP and nothing is dropped by the kernel, so only the errors column tells."
+output = '''
+13:36:10
+2: ens1f0: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff
+    RX:       bytes     packets   errors dropped  missed   mcast
+    79308402308000 88120447120        0       0       0  604112
+    TX:       bytes     packets   errors dropped carrier collsns
+    81177205913212 90196895459        0       0       0       0
+3: ens1f1: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff permaddr b8:59:9f:2e:41:7d
+    RX:       bytes     packets   errors dropped  missed   mcast
+    55080377849700 61200419833 48211907       0       0  604098
+    TX:       bytes     packets   errors dropped carrier collsns
+    78640118207346 87377909119        0       0       0       0
+13:36:20
+2: ens1f0: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff
+    RX:       bytes     packets   errors dropped  missed   mcast
+    79308442841600 88120492157        0       0       0  604112
+    TX:       bytes     packets   errors dropped carrier collsns
+    81177246106012 90196940118        0       0       0       0
+3: ens1f1: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff permaddr b8:59:9f:2e:41:7d
+    RX:       bytes     packets   errors dropped  missed   mcast
+    55080387606600 61200430674 48213991       0       0  604098
+    TX:       bytes     packets   errors dropped carrier collsns
+    78640157302746 87377952558        0       0       0       0
+'''
+
+[[evidence]]
+id = "port-check"
+title = "Repeated connection test from db-1 to db-3, port 7000"
+command = "ssh db-1 'for i in $(seq 1 12); do nc -zv -w 2 10.6.0.13 7000; done'"
+asks = ["telnet", "nc", "netcat", "can db-1 reach port 7000", "is the port open", "port check", "firewall", "test the connection"]
+role = "supporting"
+note = "Five of twelve attempts fail, in no particular order, so it is not a firewall and not a stopped service. Every attempt has a new source port. A single test would more likely than not have said that all is well."
+output = '''
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+'''
+
+[[evidence]]
+id = "traceroute"
+title = "Traceroute from db-1 to db-3"
+command = "ssh db-1 traceroute -n 10.6.0.13"
+asks = ["traceroute", "tracepath", "route between the nodes", "how many hops", "is there a router or firewall in between"]
+role = "supporting"
+note = "The nodes are direct neighbours with no router in between. The star is easy to overlook: traceroute uses a different port for each probe, and one of the three got no answer."
+output = '''
+traceroute to 10.6.0.13 (10.6.0.13), 30 hops max, 60 byte packets
+ 1  10.6.0.13  0.142 ms *  0.118 ms
+'''
+
+[[evidence]]
+id = "reactor"
+title = "Reactor utilisation per node"
+command = "avg by (instance) (avg_over_time(scylla_reactor_utilization[1h]))"
+asks = ["reactor utilization", "cpu per node", "are the nodes busy", "is one node hotter", "hot shard", "scylla load metrics"]
+role = "red_herring"
+note = "All nodes have plenty of room. db-3 is slightly less busy than the rest because it misses some of its work, not because it can't keep up."
+output = '''
+{instance="db-1"}   23.9
+{instance="db-2"}   24.2
+{instance="db-3"}   19.8
+{instance="db-4"}   23.4
+{instance="db-5"}   23.6
+{instance="db-6"}   24.0
+'''
+
+[[evidence]]
+id = "requests"
+title = "Request rate and read/write mix"
+command = "sum by (instance) (rate(scylla_cql_reads[1h])) and the same for inserts, updates and deletes, today and one week earlier"
+asks = ["request rate", "read write ratio", "is there more traffic", "queries per second", "traffic spike", "workload change"]
+role = "red_herring"
+note = "The same traffic as a week ago, about three reads for each write, spread evenly. Load did not trigger this."
+output = '''
+          reads/s   writes/s   reads/s 7d ago   writes/s 7d ago
+db-1         1624        539             1611               534
+db-2         1631        542             1608               536
+db-3         1487        491             1619               537
+db-4         1618        536             1604               531
+db-5         1627        540             1615               538
+db-6         1622        538             1612               535
+'''
+
+[[evidence]]
+id = "app-errors"
+title = "Errors in the storefront service"
+command = "kubectl logs -l app=storefront --prefix=false --since=10m | grep basket | tail -3; errors per minute from the same log"
+asks = ["client errors", "application logs", "storefront logs", "what error does the client see", "exact error", "query timeouts", "failed requests over time"]
+role = "supporting"
+note = "Reads need two replicas and got one in time. The peak is just before db-1 marks db-3 as down at 13:26:40. Until then the coordinator keeps waiting for a replica that doesn't answer."
+output = '''
+13:26:38 ERROR basket 7c02e9: ReadTimeoutException: Cassandra timeout during read query at consistency QUORUM (2 responses were required but only 1 replica responded) coordinator=10.6.0.11
+13:26:39 ERROR basket 19ffa4: ReadTimeoutException: Cassandra timeout during read query at consistency QUORUM (2 responses were required but only 1 replica responded) coordinator=10.6.0.11
+13:26:39 ERROR basket 5e8b31: WriteTimeoutException: Cassandra timeout during SIMPLE write query at consistency QUORUM (2 replica were required but only 1 acknowledged the write) coordinator=10.6.0.13
+
+13:22    12
+13:23     9
+13:24    14
+13:25   318
+13:26  2871
+13:27   604
+13:28    41
+13:29    17
+'''
+
+[[evidence]]
+id = "db3-log"
+title = "Scylla log on db-3"
+command = "ssh db-3 journalctl -u scylla-server --since '13:00' | grep -E 'gossip|rpc'"
+asks = ["logs on db-3", "db-3 scylla log", "what does db-3 say", "does db-3 see its peers", "view from db-3", "is scylla crashing on db-3"]
+role = "supporting"
+note = "db-3 runs without a crash and in turn loses sight of some peers, not the same ones at the same time. Both ends blame each other, which is typical when what lies between them is at fault."
+output = '''
+13:09:33 [shard 0] rpc - client 10.6.0.14:7000: client connection dropped: connection timed out
+13:09:34 [shard 0] gossip - InetAddress 10.6.0.14 is now DOWN, status = NORMAL
+13:17:02 [shard 0] gossip - InetAddress 10.6.0.14 is now UP, status = NORMAL
+13:21:48 [shard 0] rpc - client 10.6.0.12:7000: client connection dropped: connection timed out
+13:21:49 [shard 0] gossip - InetAddress 10.6.0.12 is now DOWN, status = NORMAL
+13:24:15 [shard 0] gossip - InetAddress 10.6.0.12 is now UP, status = NORMAL
+'''
+
+[[evidence]]
+id = "work-order"
+title = "Data centre work order from Monday"
+command = "dcops ticket show 20417"
+asks = ["what changed on monday", "data centre work", "recabling", "maintenance", "recent changes", "rack work", "ask the data centre team"]
+role = "supporting"
+note = "The work ended shortly before the trouble began, one shelf away from db-3. 'All links up' is what the team checked, and it is true."
+output = '''
+#20417  Rack B14: tidy cabling behind storage shelf        CLOSED
+Window   Mon 2025-06-09 17:00 - 18:30
+Work     Replaced 4 patch cables of storage shelf (U22-U24).
+         Re-routed the cable bundle on the left side, U18 to U26.
+Rack     U18-U19 empty, U20-U21 db-3, U22-U24 storage shelf
+Check    All links up on sw-b14-a and sw-b14-b. No alarms.
+Closed   18:24, M. Okonjo
 '''
 
 [truth]

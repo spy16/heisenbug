@@ -11,19 +11,19 @@ hints = [
 
 [ticket]
 from = "Yusuf, notifications team"
-body = "Our notification consumers are running and logging work, but the lag only goes up. And customers complain they get the same SMS three or four times. We went from 6 to 12 consumers and I think it got worse?"
+body = "Our notification consumers are running and logging work, but the lag only goes up. And customers complain they get the same SMS again and again. We went from 6 to 12 consumers and I think it got worse?"
 
 [impact]
-summary = "Login codes arrive late or not at all, while other messages are sent several times."
+summary = "Login codes don't arrive, while other messages are sent over and over."
 sla_minutes = 25
 metrics = [
   { label = "Messages waiting", start = 1250000, per_minute = 5200 },
-  { label = "Duplicate SMS sent", start = 18300, per_minute = 640 },
-  { label = "SMS bill for duplicates", prefix = "$", start = 1460, per_minute = 51 },
+  { label = "Duplicate SMS sent", start = 122000, per_minute = 640 },
+  { label = "SMS bill for duplicates", prefix = "$", start = 9760, per_minute = 51 },
 ]
 beats = [
-  { minute = 5, from = "Support desk", text = "Customers can't log in because their codes arrive 40 minutes late." },
-  { minute = 12, from = "Yusuf, notifications team", text = "One customer got the same delivery message nine times. Nine." },
+  { minute = 5, from = "Support desk", text = "Customers can't log in because their codes never arrive." },
+  { minute = 12, from = "Yusuf, notifications team", text = "One customer got the same delivery message twenty times. Twenty." },
   { minute = 19, from = "Finance", text = "The SMS provider just sent us an automatic spending alert. Is this expected?" },
 ]
 
@@ -152,6 +152,135 @@ notifier-1    19m          391Mi
 notifier-2    23m          385Mi
 notifier-3    20m          402Mi
 notifier-4    18m          379Mi
+'''
+
+[[evidence]]
+id = "sms-http"
+title = "SMS calls and their status codes"
+command = "kubectl logs notifier-4 | grep SmsClient | tail -4; sum by (status) (increase(sms_requests_total[1h]))"
+asks = ["http client logs", "status codes", "response codes from the sms provider", "are the sms calls failing", "http errors", "is the provider returning errors", "429", "rate limit", "retries"]
+role = "supporting"
+note = "Every call succeeds, only slowly. No errors, no retries and no rate limiting, so nothing here would raise an alarm. The same successful calls are simply made again for the next attempt at a batch."
+output = '''
+14:08:53 INFO  SmsClient POST /v2/messages -> 202 Accepted in 806 ms
+14:08:54 INFO  SmsClient POST /v2/messages -> 202 Accepted in 813 ms
+14:08:55 INFO  SmsClient POST /v2/messages -> 202 Accepted in 809 ms
+14:08:56 INFO  SmsClient POST /v2/messages -> 202 Accepted in 811 ms
+
+{status="202"}       38412
+{status="429"}           0
+{status="5xx"}           0
+{status="timeout"}       0
+'''
+
+[[evidence]]
+id = "sms-client-settings"
+title = "Settings of the SMS client"
+command = "kubectl exec notifier-4 -- grep -A7 '^sms:' /app/config/application.yaml"
+asks = ["http timeout", "timeout setting", "sms client config", "read timeout", "connection pool", "retry settings", "application config"]
+role = "supporting"
+note = "A single call may take up to 10 seconds, so calls of 0.8 seconds never trip this limit. It guards each call. Nothing guards the sum of 500 of them."
+output = '''
+sms:
+  base-url: https://api.sms-provider.example/v2
+  connect-timeout: 2s
+  read-timeout: 10s
+  max-retries: 2
+  retry-on: [500, 502, 503, 504]
+  max-connections: 20
+'''
+
+[[evidence]]
+id = "poll-loop"
+title = "Source of the consumer loop"
+command = "sed -n '41,60p' src/main/java/notify/NotificationConsumer.java"
+asks = ["poll loop code", "consumer code", "show me the code", "how are messages processed", "when does it commit", "is it processing in parallel", "source code"]
+role = "key"
+note = "One thread polls, sends every message of the batch one by one, and only then commits and polls again. The time between two polls is the batch size times the duration of a call. A failed commit is logged and forgotten."
+output = '''
+41  while (running.get()) {
+42      ConsumerRecords<String, Notification> records = consumer.poll(Duration.ofMillis(500));
+43      if (records.isEmpty()) continue;
+44      log.info("polled {} records from {}", records.count(), names(records.partitions()));
+45
+46      long start = System.currentTimeMillis();
+47      for (ConsumerRecord<String, Notification> r : records) {
+48          sms.send(r.value());          // returns when the provider has answered
+49      }
+50      log.info("processed {} records in {} ms", records.count(), System.currentTimeMillis() - start);
+51
+52      try {
+53          consumer.commitSync();
+54      } catch (CommitFailedException e) {
+55          log.error("commit failed: " + e);
+56      }
+57  }
+'''
+
+[[evidence]]
+id = "coordinator-log"
+title = "Broker log for this consumer group"
+command = "ssh kafka-2 grep 'group notifier' /var/log/kafka/server.log | tail -5"
+asks = ["broker logs", "group coordinator log", "kafka server log", "rebalances", "why do members leave", "group generation"]
+role = "supporting"
+note = "A member leaves every few minutes and tells the broker why. Each time the group has to wait for the members that are still busy, so nobody owns a partition for long."
+output = '''
+[2025-06-12 14:07:11,214] INFO [GroupCoordinator 2]: Preparing to rebalance group notifier in state PreparingRebalance with old generation 97 (__consumer_offsets-16) (reason: Removing member notifier-4-7c1e on LeaveGroup; client reason: consumer poll timeout has expired.) (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:09:20,031] INFO [GroupCoordinator 2]: Stabilized group notifier generation 98 (__consumer_offsets-16) with 11 members (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:09:20,044] INFO [GroupCoordinator 2]: Assignment received from leader notifier-0-b3f0 for group notifier for generation 98. The group has 11 members, 0 of which are static. (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:14:20,117] INFO [GroupCoordinator 2]: Preparing to rebalance group notifier in state PreparingRebalance with old generation 98 (__consumer_offsets-16) (reason: Removing member notifier-9-e2a4 on LeaveGroup; client reason: consumer poll timeout has expired.) (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:16:12,630] INFO [GroupCoordinator 2]: Stabilized group notifier generation 99 (__consumer_offsets-16) with 12 members (kafka.coordinator.group.GroupCoordinator)
+'''
+
+[[evidence]]
+id = "pods"
+title = "Consumer pods and restarts"
+command = "kubectl get pods -l app=notifier"
+asks = ["are the consumers restarting", "pod status", "kubectl get pods", "crash loop", "how many consumers are running", "restarts"]
+role = "red_herring"
+note = "All 12 run and none has restarted. The processes are fine. It is their membership in the group that comes and goes."
+output = '''
+NAME          READY   STATUS    RESTARTS   AGE
+notifier-0    1/1     Running   0          9d
+notifier-1    1/1     Running   0          9d
+notifier-10   1/1     Running   0          138m
+notifier-11   1/1     Running   0          138m
+notifier-2    1/1     Running   0          9d
+notifier-3    1/1     Running   0          9d
+notifier-4    1/1     Running   0          9d
+notifier-5    1/1     Running   0          9d
+notifier-6    1/1     Running   0          139m
+notifier-7    1/1     Running   0          139m
+notifier-8    1/1     Running   0          139m
+notifier-9    1/1     Running   0          139m
+'''
+
+[[evidence]]
+id = "changes"
+title = "Releases of the notifier"
+command = "helm history notifier --max 3"
+asks = ["what changed", "recent deploys", "release history", "was anything deployed", "rollback", "last release"]
+role = "red_herring"
+note = "The last release is nine days old and ran well until this morning. There is nothing to roll back."
+output = '''
+REVISION  UPDATED                   STATUS      CHART           APP VERSION  DESCRIPTION
+21        Wed May 14 13:20:44 2025  superseded  notifier-1.8.0  5.2.0        Upgrade complete
+22        Tue May 27 09:31:02 2025  superseded  notifier-1.8.0  5.2.1        Upgrade complete
+23        Tue Jun  3 10:06:17 2025  deployed    notifier-1.8.1  5.3.0        Upgrade complete
+'''
+
+[[evidence]]
+id = "provider-status"
+title = "Status page of the SMS provider"
+command = "curl -s https://status.sms-provider.example/api/v2/incidents/unresolved.json | jq -r '.incidents[0] | .name, .impact, .started_at, .incident_updates[0].body'"
+asks = ["sms provider status", "status page", "is the provider down", "provider incident", "third party outage", "contact the provider"]
+role = "supporting"
+note = "The provider confirms slow responses from shortly before 10:00 and says messages still go through. It explains the trigger, but a slow provider alone would mean slow progress, not none."
+output = '''
+Elevated API response times
+minor
+2025-06-12T09:56:00Z
+Requests to the messaging API are accepted and delivered, but take longer than usual to answer. We have identified the cause and are adding capacity. No action is needed on your side.
 '''
 
 [truth]

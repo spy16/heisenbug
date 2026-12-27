@@ -1,0 +1,352 @@
+id = "reports-stop-at-one"
+title = "Every report ends at one o'clock in the morning"
+category = "data"
+difficulty = "hard"
+tags = ["databases", "mysql", "replication", "reporting", "performance"]
+hints = [
+  "Everything the replica needs has already arrived there. Find out what it is busy applying, and since when.",
+  "It has worked on a single transaction for more than seven hours. The primary needed 52 seconds for the same one. Compare how many rows are changed with how many are read.",
+  "The replica gets each changed row by its contents, not by the statement. Ask yourself how it finds that row in this particular table.",
+]
+
+[ticket]
+from = "Ruben, data and reporting"
+body = "It's day two of our summer sale and all our reports are stuck. Not wrong, just old: every one of them ends at one o'clock last night. The buyers restock from these numbers every hour. The database behind the reports is up, it answers fast, and nobody sees an error anywhere."
+
+[impact]
+summary = "Purchasing is restocking blind on the busiest days of the year. Bestsellers are running out."
+sla_minutes = 40
+metrics = [
+  { label = "Age of the newest order in the reports", suffix = " min", start = 440, per_minute = 1 },
+  { label = "Orders missing from the reports", start = 118000, per_minute = 520 },
+  { label = "Products sold out without anyone noticing", start = 212, per_minute = 2.2 },
+]
+beats = [
+  { minute = 7, from = "Purchasing", text = "We just learned from a customer that the garden chairs are gone. What else is gone?" },
+  { minute = 18, from = "Ruben, data and reporting", text = "Can we just throw the replica away and set up a new one from last night's backup? That's about five hours." },
+  { minute = 30, from = "Head of purchasing", text = "I hear it will sort itself out. When exactly? I need a time, not a feeling." },
+]
+
+[client]
+persona = "a data engineer who writes excellent SQL and knows roughly how replication works"
+environment = "Web shop on MySQL 8.0.39. Primary shop-db-1, one replica shop-db-2 that serves only the reports. Same hardware for both: 16 cores, 128 GB RAM, NVMe. Replication uses GTIDs and row format."
+knows = [
+  "Reports read from the replica shop-db-2. Data from before one o'clock is complete, anything newer is missing.",
+  "Yesterday was the first day of the summer sale. About four times as many customers as usual bought something.",
+  "At 01:00 a scoring job runs on the primary. It updates one row in customer_scores for each customer who was active the day before. It has done that for years and takes less than a minute.",
+  "Last Thursday you removed the closed accounts from customer_scores, a third of the table. You compared the counts afterwards, and they matched. If anything, the job should be quicker now.",
+  "Nobody looks up single customers in that table. The mailing tool reads all of it once a day.",
+  "The alarm for the replica is muted between midnight and six, because the nightly jobs always cause a bit of delay.",
+  "You start work at seven. As far as you know, the reports were up to date every morning this week.",
+]
+
+[[evidence]]
+id = "report-log"
+title = "Log of the reporting tool"
+command = "kubectl logs deploy/reports --since=10m | tail -4"
+asks = ["report logs", "application logs", "what does the user see", "error in the reports", "is the query failing", "newest order"]
+role = "supporting"
+note = "Queries succeed and are quick. The data they find is seven hours old."
+output = '''
+08:15:02 INFO  report=stock_hourly   source=shop-db-2 rows=18204 took=412ms newest_order=2025-06-12 01:00:56
+08:15:03 INFO  report=sales_by_brand source=shop-db-2 rows=1377  took=655ms newest_order=2025-06-12 01:00:56
+08:20:02 INFO  report=stock_hourly   source=shop-db-2 rows=18204 took=409ms newest_order=2025-06-12 01:00:56
+08:20:03 INFO  report=sales_by_brand source=shop-db-2 rows=1377  took=661ms newest_order=2025-06-12 01:00:56
+'''
+
+[[evidence]]
+id = "replica-status"
+title = "Replica status"
+command = "mysql -h shop-db-2 -e 'SHOW REPLICA STATUS\\G' | egrep 'State|Log_File|Log_Pos|Running|Space|Behind|Error:|Gtid_Set'"
+asks = ["show replica status", "show slave status", "replication lag", "seconds behind", "is replication running", "replication error", "is the network slow", "io thread"]
+role = "supporting"
+note = "Both threads run without an error. The receiver is up to date (binlog.002217), but the applier stands still at one position in binlog.002208. So neither the network nor the primary is at fault."
+output = '''
+             Replica_IO_State: Waiting for source to send event
+              Source_Log_File: binlog.002217
+          Read_Source_Log_Pos: 227450913
+               Relay_Log_File: relay-bin.006630
+                Relay_Log_Pos: 640118378
+        Relay_Source_Log_File: binlog.002208
+           Replica_IO_Running: Yes
+          Replica_SQL_Running: Yes
+                   Last_Error:
+          Exec_Source_Log_Pos: 640118204
+              Relay_Log_Space: 9891012774
+               Until_Log_File:
+                Until_Log_Pos: 0
+        Seconds_Behind_Source: 26427
+                Last_IO_Error:
+               Last_SQL_Error:
+    Replica_SQL_Running_State: Waiting for dependent transaction to commit
+           Retrieved_Gtid_Set: 7c2e6f10-3b1d-11ee-9a44-0a58a9feac02:1-918844107
+            Executed_Gtid_Set: 7c2e6f10-3b1d-11ee-9a44-0a58a9feac02:1-917204418
+'''
+
+[[evidence]]
+id = "processlist"
+title = "Threads on the replica"
+command = "mysql -h shop-db-2 -e 'SHOW PROCESSLIST'"
+asks = ["show processlist", "what is the replica doing", "running queries", "is a report blocking replication", "locks", "worker threads", "long running queries"]
+role = "supporting"
+note = "One worker has been applying row changes for over seven hours, and the others wait for it. The reports are idle, so they don't block anything."
+output = '''
+Id      User             Host             db       Command  Time     State                                          Info
+5       event_scheduler  localhost        NULL     Daemon   7430089  Waiting on empty queue                         NULL
+11      system user      connecting host  NULL     Connect  7430088  Waiting for source to send event               NULL
+12      system user                       NULL     Query    26374    Waiting for dependent transaction to commit    NULL
+13      system user                       shop     Query    26427    Applying batch of row changes (update)         NULL
+14      system user                       shop     Query    26375    Waiting for preceding transaction to commit    NULL
+15      system user                       shop     Query    26375    Waiting for preceding transaction to commit    NULL
+16      system user                       NULL     Connect  26376    Waiting for an event from Coordinator          NULL
+880412  reports          10.7.2.31:51840  shop     Sleep    28                                                      NULL
+880413  reports          10.7.2.31:51842  shop     Sleep    27                                                      NULL
+880977  root             localhost        NULL     Query    0        init                                           SHOW PROCESSLIST
+'''
+
+[[evidence]]
+id = "current-transaction"
+title = "The transaction being applied, one minute apart"
+command = "mysql -h shop-db-2 -e \"SELECT NOW(), trx_started, trx_operation_state, trx_rows_modified FROM information_schema.innodb_trx WHERE trx_rows_modified > 0; SELECT applying_transaction, applying_transaction_original_commit_timestamp FROM performance_schema.replication_applier_status_by_worker WHERE worker_id = 1\"   # twice"
+asks = ["innodb_trx", "progress of the transaction", "how far is it", "replication_applier_status_by_worker", "big transaction", "is it making progress", "when will it be done"]
+role = "key"
+note = "It moves, but only by about 19 rows a second, and it gets slower: the first half took under three hours. 1.02 of 1.24 million rows sounds like almost done, and yet it needs until about noon."
+output = '''
+NOW()                trx_started          trx_operation_state  trx_rows_modified
+2025-06-12 08:20:31  2025-06-12 01:00:56  fetching rows        1016071
+applying_transaction                            applying_transaction_original_commit_timestamp
+7c2e6f10-3b1d-11ee-9a44-0a58a9feac02:917204419  2025-06-12 01:00:56.402117
+
+NOW()                trx_started          trx_operation_state  trx_rows_modified
+2025-06-12 08:21:31  2025-06-12 01:00:56  fetching rows        1017226
+applying_transaction                            applying_transaction_original_commit_timestamp
+7c2e6f10-3b1d-11ee-9a44-0a58a9feac02:917204419  2025-06-12 01:00:56.402117
+'''
+
+[[evidence]]
+id = "innodb-counters"
+title = "InnoDB row counters on the replica, ten seconds apart"
+command = "mysqladmin -h shop-db-2 -r -i 10 -c 2 extended-status | egrep 'Innodb_rows|Innodb_buffer_pool_reads'   # second sample: difference"
+asks = ["rows read", "innodb status", "handler counters", "innodb metrics", "rows examined", "what is the replica reading", "buffer pool"]
+role = "key"
+note = "26 million rows read to change 193. That is about 135,000 rows read for each one written, all from memory. The replica isn't writing much, it is searching."
+output = '''
+| Innodb_buffer_pool_reads              | 0         |
+| Innodb_rows_deleted                   | 0         |
+| Innodb_rows_inserted                  | 0         |
+| Innodb_rows_read                      | 26004118  |
+| Innodb_rows_updated                   | 193       |
+'''
+
+[[evidence]]
+id = "table-definition"
+title = "Definition of the customer_scores table"
+command = "SHOW CREATE TABLE shop.customer_scores\\G SELECT table_rows, data_length FROM information_schema.tables WHERE table_name = 'customer_scores';"
+asks = ["show create table", "table schema", "primary key", "indexes on customer_scores", "table definition", "how big is the table", "ddl"]
+role = "key"
+note = "No primary key and no index at all. To find a row, the replica has to read the table from the start. The primary has the same definition."
+output = '''
+*************************** 1. row ***************************
+       Table: customer_scores
+Create Table: CREATE TABLE `customer_scores` (
+  `customer_id` bigint unsigned NOT NULL,
+  `segment` varchar(16) NOT NULL,
+  `score` decimal(6,2) NOT NULL,
+  `lifetime_value` decimal(12,2) NOT NULL,
+  `churn_risk` decimal(4,3) NOT NULL,
+  `last_order_at` datetime DEFAULT NULL,
+  `updated_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+*************************** 1. row ***************************
+ TABLE_ROWS: 17929100
+DATA_LENGTH: 1200619520
+'''
+
+[[evidence]]
+id = "job"
+title = "The scoring job and its log"
+command = "cat jobs/score_customers.sql; tail -3 /var/log/jobs/score_customers.log"
+asks = ["scoring job", "what runs at one o'clock", "nightly job", "cron", "job log", "update statement", "what happened at 01:00"]
+role = "supporting"
+note = "One statement, one transaction. The primary reads the table once, looks up each customer in daily_activity, and is done in 52 seconds."
+output = '''
+UPDATE customer_scores s
+  JOIN daily_activity a ON a.customer_id = s.customer_id AND a.activity_date = CURDATE() - INTERVAL 1 DAY
+   SET s.score = LEAST(100, s.score * 0.9 + a.orders * 2),
+       s.lifetime_value = s.lifetime_value + a.spend,
+       s.last_order_at = a.last_order_at,
+       s.updated_at = NOW();
+
+2025-06-10 01:00:31 score_customers OK  309876 rows changed in 27 s
+2025-06-11 01:00:31 score_customers OK  312094 rows changed in 27 s
+2025-06-12 01:00:56 score_customers OK 1240118 rows changed in 52 s
+'''
+
+[[evidence]]
+id = "history"
+title = "Scoring job and replica delay, night by night"
+command = "SELECT night, rows_changed, job_seconds, max_seconds_behind, caught_up_at FROM ops.nightly_summary WHERE night >= '2025-06-03';"
+asks = ["lag history", "replication lag over time", "when did it start", "previous nights", "was it like this before", "metrics of the last week"]
+role = "key"
+note = "The delay didn't begin with the sale. It began on the night after last Thursday, when it went from seconds to nearly three hours, hidden by the muted alarm. The sale only made it four times longer."
+output = '''
+night        rows_changed   job_seconds   max_seconds_behind   caught_up_at
+2025-06-03         301442            11                   14          01:00
+2025-06-04         297310            11                   13          01:00
+2025-06-05         305127            11                   15          01:00
+2025-06-06         303940            27                 9656          03:41
+2025-06-07         318205            28                10109          03:49
+2025-06-08         296771            27                 9429          03:37
+2025-06-09         288412            26                 9163          03:33
+2025-06-10         309876            27                 9844          03:44
+2025-06-11         312094            27                 9915          03:46
+2025-06-12        1240118            52                26427+             -
+'''
+
+[[evidence]]
+id = "changes"
+title = "Database changes of the past two weeks"
+command = "cat ops/db-changes/2025-06.md"
+asks = ["what changed", "recent changes", "how were the accounts removed", "cleanup last thursday", "migrations", "schema changes"]
+role = "key"
+note = "CREATE TABLE ... AS SELECT copies columns and rows, but no keys and no indexes. The counts matched, and the table looked the same."
+output = '''
+## CHG-3381  Thu 2025-06-05 14:12  shop-db-1  (Ruben)
+Remove closed accounts from customer_scores. Copy instead of DELETE, so the space is freed.
+
+    CREATE TABLE customer_scores_new AS
+      SELECT s.* FROM customer_scores s JOIN customers c ON c.id = s.customer_id
+      WHERE c.closed_at IS NULL;
+    RENAME TABLE customer_scores TO customer_scores_old, customer_scores_new TO customer_scores;
+    DROP TABLE customer_scores_old;
+
+Before 27104882 rows, after 18000216 rows. Same as customers without closed_at. OK
+
+## CHG-3377  Mon 2025-06-02 10:30  shop-db-1, shop-db-2  (ops)
+max_connections 500 -> 800 for the sale.
+'''
+
+[[evidence]]
+id = "binlog"
+title = "The transaction in the binary log"
+command = "mysqlbinlog -v --base64-output=decode-rows --include-gtids='7c2e6f10-3b1d-11ee-9a44-0a58a9feac02:917204419' binlog.002208 | awk '/Update_rows: table id/ {n++} /^### UPDATE/ {r++} /last_committed/ && !g {g=1; print} END {print n \" Update_rows events, \" r \" rows\"}'; first row of the first event"
+asks = ["mysqlbinlog", "binary log", "what is in the binlog", "size of the transaction", "row events", "row image", "binlog format"]
+role = "supporting"
+note = "93 MB, which copies in a second. It holds no UPDATE statement, only 1,240,118 rows before and after, in 11,350 packets of about 109. The complete old row is the only description of which row is meant."
+output = '''
+#250612  1:00:04 server id 1  end_log_pos 640118290 CRC32 0x7fdf3e7a  GTID  last_committed=881204  sequence_number=881207  rbr_only=yes  original_committed_timestamp=1749690056402117  immediate_commit_timestamp=1749690056402117  transaction_length=92793561
+11350 Update_rows events, 1240118 rows
+
+### UPDATE `shop`.`customer_scores`
+### WHERE
+###   @1=100107
+###   @2='regular'
+###   @3=41.20
+###   @4=5506.37
+###   @5=0.053
+###   @6='2025-05-23 18:20:11'
+###   @7='2025-05-24 01:00:04'
+### SET
+###   @1=100107
+###   @2='regular'
+###   @3=39.08
+###   @4=5553.37
+###   @5=0.053
+###   @6='2025-06-11 20:41:57'
+###   @7='2025-06-12 01:00:04'
+'''
+
+[[evidence]]
+id = "replica-settings"
+title = "Replication settings"
+command = "mysql -h shop-db-2 -e \"SHOW VARIABLES WHERE Variable_name IN ('replica_parallel_workers', 'replica_parallel_type', 'replica_preserve_commit_order', 'binlog_format', 'binlog_row_image', 'binlog_row_event_max_size', 'slave_rows_search_algorithms', 'sql_require_primary_key', 'super_read_only', 'max_connections')\""
+asks = ["replica_parallel_workers", "parallel replication", "replication settings", "my.cnf", "mysql config", "binlog_format", "slave_rows_search_algorithms"]
+role = "supporting"
+note = "All defaults. Four workers don't help, because one transaction is always applied by one of them. HASH_SCAN saves reading the table for every single row, but it still has to be read again for each packet of rows, 11,350 times."
+output = '''
+Variable_name                  Value
+binlog_format                  ROW
+binlog_row_event_max_size      8192
+binlog_row_image               FULL
+max_connections                800
+replica_parallel_type          LOGICAL_CLOCK
+replica_parallel_workers       4
+replica_preserve_commit_order  ON
+slave_rows_search_algorithms   INDEX_SCAN,HASH_SCAN
+sql_require_primary_key        OFF
+super_read_only                ON
+'''
+
+[[evidence]]
+id = "replica-load"
+title = "CPU, memory and disk of the replica"
+command = "ssh shop-db-2 'uptime; top -H -b -n1 -p $(pidof mysqld) | awk \"NR>6 && NR<11 {print \\$1, \\$9}\"; iostat -x 5 2 nvme0n1 | tail -2; free -g | head -2'"
+asks = ["replica cpu", "is the replica overloaded", "disk io", "iostat", "memory", "load average", "top", "is the hardware too weak", "restarts", "uptime"]
+role = "red_herring"
+note = "One thread uses one core completely, the other 15 are idle and so is the disk. It looks like a machine with nothing to do. More cores or faster disks would change nothing."
+output = '''
+ 08:21:40 up 86 days,  0:12,  1 user,  load average: 1.03, 1.05, 1.04
+PID %CPU
+2291 99.7
+2290 0.3
+2203 0.0
+Device            r/s     rkB/s   r_await     w/s     wkB/s   w_await  aqu-sz  %util
+nvme0n1          0.20      3.20      0.09   96.40    902.40      0.04    0.00   0.61
+               total        used        free      shared  buff/cache   available
+Mem:             125          90           3           0          31          34
+'''
+
+[[evidence]]
+id = "error-log"
+title = "MySQL error log of the replica"
+command = "ssh shop-db-2 tail -3 /var/log/mysql/error.log"
+asks = ["error log", "mysql logs", "database logs", "errors on the replica", "did the replica restart", "crash"]
+role = "red_herring"
+note = "Nothing since the last start in March. For MySQL this is slow work and not an error, so it doesn't complain."
+output = '''
+2025-03-18T08:26:01.504530Z 0 [System] [MY-010931] [Server] /usr/sbin/mysqld: ready for connections. Version: '8.0.39'  socket: '/var/run/mysqld/mysqld.sock'  port: 3306  MySQL Community Server - GPL.
+2025-03-18T08:26:01.657844Z 11 [System] [MY-014002] [Repl] Replica receiver thread for channel '': connected to source 'repl@shop-db-1:3306' with server_uuid=7c2e6f10-3b1d-11ee-9a44-0a58a9feac02, server_id=1. Starting GTID-based replication.
+'''
+
+[[evidence]]
+id = "primary"
+title = "Load and write rate of the primary"
+command = "binlog volume per hour and CPU of shop-db-1, last night compared with the week before"
+asks = ["primary load", "is the primary ok", "write rate", "is there more traffic", "binlog size per hour", "sale traffic", "master status"]
+role = "red_herring"
+note = "The sale doubles the writes, which a replica of the same size applies easily. Traffic is the obvious explanation, and it is wrong: while the big one is running, none of this is applied at all."
+output = '''
+hour (UTC)    binlog MB   week before   cpu
+01:00 - 02:00       1104           640    9%
+02:00 - 03:00        902           471    7%
+03:00 - 04:00        848           430    7%
+04:00 - 05:00        960           466    8%
+05:00 - 06:00       1180           588   10%
+06:00 - 07:00       1610           790   13%
+07:00 - 08:00       1962           961   16%
+'''
+
+[truth]
+root_cause = "customer_scores lost its primary key last Thursday, when it was rebuilt with CREATE TABLE ... AS SELECT. With row-based replication the replica gets the old contents of every changed row and has to find that row by itself. Without a key it reads the table from the start for each packet of about 109 rows. For last night's 1,240,118 rows that is 11,350 scans through a table of 18 million rows, about eleven hours, and every later transaction waits behind it."
+chain = [
+  "The clean-up on 5 June copied the rows of customer_scores, but not its primary key.",
+  "On the primary, the nightly UPDATE now reads the whole table once. It went from 11 to 27 seconds, and nobody noticed.",
+  "The replica doesn't run the UPDATE. It gets row changes in packets of 8 kB and searches the table for each packet, reading 9 million rows on average.",
+  "On normal nights that took almost three hours and was over before anyone looked. The alarm was muted.",
+  "The sale brought four times as many changed rows, so it takes four times as long, and the reports have been standing still since 01:00:56.",
+]
+fixes = [
+  "Give the table its key on the replica first. STOP REPLICA alone waits until the transaction is finished, so also KILL the worker thread (13), which rolls it back. Then turn super_read_only off for the moment, SET sql_log_bin = 0, ALTER TABLE customer_scores ADD PRIMARY KEY (customer_id), START REPLICA. The same transaction now takes well under a minute, and the rest of the morning follows.",
+  "Add the same key on the primary, also with sql_log_bin = 0, because the replica already has it. InnoDB does this online.",
+  "Set sql_require_primary_key = ON, so a table without a key can't be created any more.",
+  "Until it has caught up, let the most urgent stock report read from the primary.",
+]
+bad_fixes = [
+  { fix = "Wait until it is done", why = "it needs until about noon, not the short while that 82% suggests, and it all begins again at 01:00 tonight" },
+  { fix = "Raise replica_parallel_workers", why = "a single transaction is applied by a single worker, however many there are" },
+  { fix = "Split the UPDATE into small batches", why = "the replica still gets the same rows in the same packets and scans the table for each of them" },
+  { fix = "Build a new replica from the backup", why = "the backup contains the same table without a key. It takes five hours, and by tonight's job at the latest you are back where you are now" },
+  { fix = "Skip the transaction", why = "the replica would then differ from the primary without anyone knowing, and tonight's job gets stuck again" },
+]
+lesson = "A replica doesn't repeat your statement, it looks for your rows. A table without a primary key can be harmless on the primary and bring its replica to a halt."
+spoilers = ["primary key", "no key", "without a key", "missing index", "no index", "full scan", "table scan", "row events", "create table"]

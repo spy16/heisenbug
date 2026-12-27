@@ -67,15 +67,16 @@ title = "Compactions running now"
 command = "nodetool compactionstats"
 asks = ["compactionstats", "what is compacting", "pending compactions", "current compactions"]
 role = "supporting"
-note = "Many large jobs, all on one table. It doesn't say which windows they belong to, so keep going."
+note = "One large job on each of the 32 shards, all on one table. It doesn't say which windows they belong to, so keep going."
 output = '''
 pending tasks: 87
 - telemetry.readings: 87
 
 id                                   compaction type keyspace  table    completed    total        unit  progress
-0c1f7a10-4781-11f0-9d1e-3f4b7c1a22e0 COMPACTION      telemetry readings 4294967296  8642183168  bytes 49.70%
-11b20c40-4781-11f0-9d1e-3f4b7c1a22e0 COMPACTION      telemetry readings 1760936591   8574409113  bytes 20.54%
-1a9e4c70-4781-11f0-9d1e-3f4b7c1a22e0 COMPACTION      telemetry readings 7086696038  8620359680  bytes 82.21%
+4280fe80-4793-11f0-9d1e-3f4b7c1a22e0 COMPACTION      telemetry readings 4294967296   8642183168   bytes 49.70%
+752af700-4793-11f0-9d1e-3f4b7c1a22e0 COMPACTION      telemetry readings 1760936591   8574409113   bytes 20.54%
+0a79bb80-4793-11f0-9d1e-3f4b7c1a22e0 COMPACTION      telemetry readings 7086696038   8620359680   bytes 82.21%
+(29 more, all telemetry.readings, all between 8.5 and 8.7 GB)
 '''
 
 [[evidence]]
@@ -84,15 +85,15 @@ title = "Recent compaction history"
 command = "nodetool compactionhistory | grep readings | head -8"
 asks = ["compaction history", "bytes in and bytes out", "what has been compacted", "write amplification"]
 role = "key"
-note = "Each job reads about 8 GB and writes about 8 GB back. It rewrites one shard's share of a whole day to merge in a few megabytes, and then does it again."
+note = "Each job reads about 8 GB and writes about 8 GB back. It rewrites one shard's share of a whole day to merge in a megabyte or two, and then does it again. One such job finishes on this node about every nine seconds."
 output = '''
 id        keyspace_name columnfamily_name compacted_at            bytes_in    bytes_out
-f1c0a2d0  telemetry     readings          2025-06-12T13:41:20.118 8644172185 8642802483
-e2b87140  telemetry     readings          2025-06-12T13:38:02.440 8576034406 8574356684
-d09a5510  telemetry     readings          2025-06-12T13:30:47.902 8621601587 8620343296
-c4410be0  telemetry     readings          2025-06-12T13:21:33.071 8641445888 8640187596
-b7f3e6a0  telemetry     readings          2025-06-12T13:17:58.655 8573098393 8571840102
-a55d1290  telemetry     readings          2025-06-12T13:09:14.230 8619085004 8617826713
+e62d2140  telemetry     readings          2025-06-12T13:46:02.118 8644172185 8642802483
+e12b6440  telemetry     readings          2025-06-12T13:45:53.440 8576034406 8574356684
+db9110c0  telemetry     readings          2025-06-12T13:45:44.902 8621601587 8620343296
+d5c8f680  telemetry     readings          2025-06-12T13:45:34.071 8641445888 8640187596
+d0c73980  telemetry     readings          2025-06-12T13:45:26.655 8573098393 8571840102
+cbc57c80  telemetry     readings          2025-06-12T13:45:17.230 8619085004 8617826713
 '''
 
 [[evidence]]
@@ -195,6 +196,132 @@ Attempted: 0
 repair/weekly   DONE   last success 08 Jun 25 04:12 UTC   next 15 Jun 25 01:00 UTC
 '''
 
+[[evidence]]
+id = "scylla-log"
+title = "Scylla log on one node"
+command = "systemctl show scylla-server -p NRestarts,ActiveEnterTimestamp; journalctl -u scylla-server --since 13:45 | grep Compacted | tail -3"
+asks = ["scylla logs", "database logs", "journalctl", "server log", "errors in the log", "did a node restart", "is scylla restarting"]
+role = "supporting"
+note = "No restarts and no errors, only finished compactions. Each one spends almost five minutes to turn 8 GB into the same 8 GB. The input is one large file plus a few tiny ones."
+output = '''
+NRestarts=0
+ActiveEnterTimestamp=Tue 2025-05-27 09:41:18 UTC
+Jun 12 13:45:44 scylla-4 scylla[2113]:  [shard 27:comp] compaction - [Compact telemetry.readings db9110c0-4792-11f0-9d1e-3f4b7c1a22e0] Compacted 4 sstables to [/var/lib/scylla/data/telemetry/readings-5d0a7b80e1c311ee8f3c1d2e3f4a5b6c/me-3gr2_1204_1satc3q9cdy242b5b8-big-Data.db:level=0]. 8GB to 8GB (~99% of original) in 292602ms = 29MB/s. ~868516 total partitions merged to 839919.
+Jun 12 13:45:53 scylla-4 scylla[2113]:  [shard  3:comp] compaction - [Compact telemetry.readings e12b6440-4792-11f0-9d1e-3f4b7c1a22e0] Compacted 5 sstables to [/var/lib/scylla/data/telemetry/readings-5d0a7b80e1c311ee8f3c1d2e3f4a5b6c/me-3gr2_120d_4618g277pmfmxgk216-big-Data.db:level=0]. 8GB to 8GB (~99% of original) in 291740ms = 29MB/s. ~873532 total partitions merged to 835402.
+Jun 12 13:46:02 scylla-4 scylla[2113]:  [shard 11:comp] compaction - [Compact telemetry.readings e62d2140-4792-11f0-9d1e-3f4b7c1a22e0] Compacted 4 sstables to [/var/lib/scylla/data/telemetry/readings-5d0a7b80e1c311ee8f3c1d2e3f4a5b6c/me-3gr2_120m_0lfls33lqw4im8s3ct-big-Data.db:level=0]. 8GB to 8GB (~99% of original) in 292018ms = 29MB/s. ~873321 total partitions merged to 842117.
+'''
+
+[[evidence]]
+id = "timeline"
+title = "Compaction, writes and read latency by day"
+command = "avg_over_time(...[1d]) for pending compactions, compaction MB/s per node, device writes/s and read p99"
+asks = ["when did it start", "metrics over the last two weeks", "write rate over time", "is there more traffic", "latency graph", "pending compactions over time", "ingest rate"]
+role = "supporting"
+note = "Device writes are flat, while compaction went from 12 MB/s to over 900 MB/s within a day of 4 June. The data coming in did not change. Something else about the writes did."
+output = '''
+day          pending   compaction_MB/s   device_writes/s   read_p99_ms
+2025-06-01         2                12            401200           6.1
+2025-06-02         3                12            398700           6.0
+2025-06-03         2                11            400100           6.2
+2025-06-04        29               402            400900          24.8
+2025-06-05        61               921            399300          71.4
+2025-06-06        70               938            400600          80.2
+2025-06-07        74               941            398800          83.0
+2025-06-08        77               944            399100          84.7
+2025-06-09        79               943            401500          86.1
+2025-06-10        82               946            400800          88.3
+2025-06-11        71              1190            400200         121.5
+2025-06-12        87               947            400300          90.2
+'''
+
+[[evidence]]
+id = "changes"
+title = "Platform change log, last three weeks"
+command = "curl -s changelog.internal/telemetry?days=21"
+asks = ["what changed", "recent deploys", "deployment history", "releases last week", "what happened on 4 june", "change log"]
+role = "supporting"
+note = "One entry falls on the day compaction took off. Low volume made it easy to dismiss."
+output = '''
+2025-05-27 09:20  scylla          OS security patches, rolling restart of all 6 nodes
+2025-05-30 14:05  ingest          v3.18.2, log format only
+2025-06-04 10:12  corrections     v1.0.0, first production release (team data quality)
+2025-06-06 11:40  dashboard-api   v7.4.0, new colour theme
+2025-06-11 10:55  scylla          compaction_static_shares 0 -> 1000 on all nodes (Wen)
+2025-06-11 19:30  scylla          compaction_static_shares back to 0 (Wen)
+'''
+
+[[evidence]]
+id = "cpu"
+title = "CPU time by scheduling group"
+command = "avg by (group) (rate(scylla_scheduler_runtime_ms{instance=\"scylla-4\"}[5m])) / 10   # percent of each shard"
+asks = ["cpu usage", "reactor utilization", "load on the nodes", "top", "what is using the cpu", "scheduling groups", "are the shards busy"]
+role = "supporting"
+note = "The shards are full, and compaction takes more than half of them. Queries get what is left, which explains the latency but not why there is so much to compact."
+output = '''
+{group="compaction"}           54.1
+{group="statement"}            39.6
+{group="memtable"}              1.8
+{group="main"}                  1.7
+{group="memtable_to_cache"}     0.9
+{group="gossip"}                0.1
+{group="streaming"}             0.0
+'''
+
+[[evidence]]
+id = "nodes"
+title = "Cluster status and disk space"
+command = "nodetool status; df -h /var/lib/scylla"
+asks = ["nodetool status", "are all nodes up", "is one node worse", "disk space", "is the disk full", "df", "cluster health", "load per node"]
+role = "red_herring"
+note = "All nodes are up and equally full, with plenty of room. This is not one bad node, and compaction isn't stuck for lack of space."
+output = '''
+Datacenter: dc1
+===============
+Status=Up/Down
+|/ State=Normal/Leaving/Joining/Moving
+-- Address   Load    Tokens Owns Host ID                              Rack
+UN 10.4.0.11 7.72 TB 256    ?    0b1c6a52-6b0e-4c53-9d0f-0d6f3c1b7a11 r1
+UN 10.4.0.12 7.77 TB 256    ?    3f7d9e04-51aa-4f0d-8a5c-94c2e60d1b12 r2
+UN 10.4.0.13 7.69 TB 256    ?    58e2c7b1-0f3d-4b9a-b6de-27a1f85c9c13 r3
+UN 10.4.0.14 7.74 TB 256    ?    7a90d3f6-c214-47e8-8f1b-5be3d06a4d14 r1
+UN 10.4.0.15 7.71 TB 256    ?    9c41b8e5-2d67-4a30-a7c9-e81f4b275e15 r2
+UN 10.4.0.16 7.76 TB 256    ?    c6f805a9-7e1b-4d82-93e4-1a6c9d380f16 r3
+
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/nvme0n1     14T  8.0T  6.1T  57% /var/lib/scylla
+'''
+
+[[evidence]]
+id = "compaction-settings"
+title = "Compaction settings of the server"
+command = "SELECT name, source, value FROM system.config WHERE name IN ('compaction_static_shares', 'compaction_throughput_mb_per_sec', 'compaction_enforce_min_threshold');"
+asks = ["compaction settings", "scylla.yaml", "compaction throughput", "compaction shares", "is compaction throttled", "scylla configuration"]
+role = "red_herring"
+note = "All defaults: no throttle, and shares set by the backlog controller. The server is willing and able to compact. It is being handed too much to do."
+output = '''
+ name                             | source  | value
+----------------------------------+---------+-------
+ compaction_enforce_min_threshold | default | false
+         compaction_static_shares | default |     0
+ compaction_throughput_mb_per_sec | default |     0
+
+(3 rows)
+'''
+
+[[evidence]]
+id = "dashboard-log"
+title = "Errors in the dashboard service"
+command = "kubectl logs deploy/dashboard-api --since=5m | tail -4"
+asks = ["dashboard logs", "client errors", "what error do users see", "application log", "timeouts", "the exact error"]
+role = "supporting"
+note = "A page does 288 reads one after another. They took a third of a second when reads were quick, and now they don't fit in three. Nothing fails in Scylla itself."
+output = '''
+13:45:31 WARN  page=overview site=4411 deadline of 3000 ms exceeded: 212 of 288 partition reads done (p50 5 ms, p99 91 ms)
+13:45:31 ERROR GET /sites/4411/overview -> 504 in 3001 ms
+13:45:38 WARN  page=overview site=1093 deadline of 3000 ms exceeded: 219 of 288 partition reads done (p50 5 ms, p99 88 ms)
+13:45:38 ERROR GET /sites/1093/overview -> 504 in 3002 ms
+'''
+
 [truth]
 root_cause = "The new corrections service writes with USING TIMESTAMP set to the original event time. Its updates therefore land in time windows from the past 30 days that were already closed. Each flush drops small SSTables into those windows, and time-window compaction rewrites a full day of data, about 8 GB per shard, to merge in a few megabytes, over and over."
 chain = [
@@ -207,7 +334,7 @@ chain = [
 fixes = [
   "Pause the corrections service first. Compaction should drain, which also confirms the diagnosis.",
   "Then keep corrections out of old windows: write them to a separate table with a strategy meant for updates (size-tiered, incremental or leveled) and merge on read.",
-  "Or collect corrections and apply them in rare, large batches, so each window is rewritten once a day at most, not every few minutes.",
+  "Or collect corrections and apply them in rare, large batches, so each window is rewritten once a day at most, not around the clock.",
   "Using the current time as the write timestamp also stops the rewrites. It mixes data of different ages in one window, so whole-SSTable expiry gets less efficient, and replays need another way to stay idempotent.",
 ]
 bad_fixes = [

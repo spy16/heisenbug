@@ -131,7 +131,7 @@ output = '''
 [[evidence]]
 id = "pg-log"
 title = "Postgres log mentions of the CDC tool"
-command = "grep cdc /var/log/postgresql/postgresql-16-main.log* | tail -4"
+command = "zgrep -h cdc /var/log/postgresql/postgresql-16-main.log* | tail -4"
 asks = ["postgres logs", "when was the cdc tool last connected", "log for the slot", "who used the slot"]
 role = "supporting"
 note = "The last connection was 17 days ago, which matches when the growth began. Nobody has come back since."
@@ -139,6 +139,131 @@ output = '''
 2025-05-26 09:14:20 UTC [40112] cdc_trial@app LOG:  starting logical decoding for slot "cdc_trial_slot"
 2025-05-26 16:31:57 UTC [40112] cdc_trial@app LOG:  could not receive data from client: Connection reset by peer
 2025-05-26 16:31:57 UTC [40112] cdc_trial@app LOG:  unexpected EOF on standby connection
+'''
+
+[[evidence]]
+id = "df"
+title = "Filesystem usage"
+command = "df -h /var/lib/postgresql /var/log; df -i /var/lib/postgresql"
+asks = ["df", "disk usage", "how full is the disk", "free space", "inodes", "which filesystem is full"]
+role = "supporting"
+note = "Only the database volume is filling up. It fits the directory sizes, so there are no hidden or deleted files to look for."
+output = '''
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/nvme1n1    880G  853G   27G  97% /var/lib/postgresql
+/dev/nvme0n1p1   97G   21G   77G  22% /
+Filesystem        Inodes IUsed     IFree IUse% Mounted on
+/dev/nvme1n1   461373440 47218 461326222    1% /var/lib/postgresql
+'''
+
+[[evidence]]
+id = "query-logging"
+title = "Query logging settings and size of the log folder"
+command = "psql -c \"SELECT name, setting FROM pg_settings WHERE name IN ('log_statement', 'log_min_duration_statement', 'log_checkpoints', 'log_temp_files') ORDER BY 1\"; du -sh /var/log/postgresql; ls -lh /var/log/postgresql"
+asks = ["log_statement", "is query logging on", "log settings", "size of the logs", "log folder", "are the logs filling the disk", "log rotation", "slow query log"]
+role = "red_herring"
+note = "Verbose logging does fill disks, but here only slow statements are logged, rotation works, and the folder is under 1 GB on another volume."
+output = '''
+            name            | setting
+----------------------------+---------
+ log_checkpoints            | on
+ log_min_duration_statement | 1000
+ log_statement              | none
+ log_temp_files             | -1
+(4 rows)
+
+412M    /var/log/postgresql
+total 412M
+-rw-r----- 1 postgres adm 164M Jun 12 13:58 postgresql-16-main.log
+-rw-r----- 1 postgres adm 221M Jun  8 00:00 postgresql-16-main.log.1
+-rw-r----- 1 postgres adm  14M Jun  1 00:00 postgresql-16-main.log.2.gz
+-rw-r----- 1 postgres adm  13M May 25 00:00 postgresql-16-main.log.3.gz
+'''
+
+[[evidence]]
+id = "checkpoints"
+title = "Checkpoints in the Postgres log"
+command = "grep checkpoint /var/log/postgresql/postgresql-16-main.log | tail -4"
+asks = ["checkpoint activity", "are checkpoints running", "checkpoint logs", "log_checkpoints", "checkpoint frequency", "are wal files recycled"]
+role = "supporting"
+note = "Checkpoints finish on time, every five minutes. But '0 removed, 0 recycled' is not normal on a server that writes 140 MB in between. Something forbids Postgres to reuse any file."
+output = '''
+2025-06-12 13:47:30 UTC [1187] LOG:  checkpoint starting: time
+2025-06-12 13:52:00 UTC [1187] LOG:  checkpoint complete: wrote 9437 buffers (0.9%); 0 WAL file(s) added, 0 removed, 0 recycled; write=269.871 s, sync=0.021 s, total=269.934 s; sync files=184, longest=0.004 s, average=0.001 s; distance=145580 kB, estimate=146210 kB; lsn=E02/AAC1D630, redo lsn=E02/A2E5C2A8
+2025-06-12 13:52:30 UTC [1187] LOG:  checkpoint starting: time
+2025-06-12 13:57:00 UTC [1187] LOG:  checkpoint complete: wrote 9388 buffers (0.9%); 1 WAL file(s) added, 0 removed, 0 recycled; write=269.902 s, sync=0.019 s, total=269.957 s; sync files=191, longest=0.003 s, average=0.001 s; distance=146012 kB, estimate=146190 kB; lsn=E02/B3B20A18, redo lsn=E02/ABCF32A8
+'''
+
+[[evidence]]
+id = "wal-rate"
+title = "How much WAL the server writes"
+command = "SELECT pg_size_pretty(wal_bytes) AS written, stats_reset, pg_size_pretty(wal_bytes / extract(epoch FROM now() - stats_reset)::numeric * 86400) AS per_day FROM pg_stat_wal;"
+asks = ["wal generation rate", "how much wal per day", "pg_stat_wal", "write volume", "did writes increase", "is there more traffic"]
+role = "supporting"
+note = "About 40 GB a day is the average over the past year, so writes have not increased. The server always wrote this much. What is new is that it stays."
+output = '''
+ written |          stats_reset          | per_day
+---------+-------------------------------+---------
+ 14 TB   | 2024-06-20 08:11:37.402915+00 | 40 GB
+(1 row)
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes on the server"
+command = "uptime; grep -A2 '^Start-Date: 2025-0[56]' /var/log/apt/history.log; ls -l --time-style=long-iso /etc/postgresql/16/main/*.conf; crontab -l -u postgres"
+asks = ["what changed", "recent changes", "package upgrades", "was postgres upgraded", "config changes", "cron jobs", "was the server rebooted", "uptime"]
+role = "red_herring"
+note = "One routine library update, and config files untouched since February. Nothing was changed on the server itself. Whatever began in late May came in through a database connection."
+output = '''
+ 14:01:22 up 121 days,  5:09,  2 users,  load average: 1.84, 1.79, 1.81
+Start-Date: 2025-05-14  06:21:07
+Commandline: /usr/bin/unattended-upgrade
+Upgrade: libssl3:amd64 (3.0.2-0ubuntu1.18, 3.0.2-0ubuntu1.19), openssl:amd64 (3.0.2-0ubuntu1.18, 3.0.2-0ubuntu1.19)
+-rw-r----- 1 postgres postgres   143 2025-02-11 08:40 /etc/postgresql/16/main/pg_ctl.conf
+-rw-r----- 1 postgres postgres  5924 2025-02-11 08:44 /etc/postgresql/16/main/pg_hba.conf
+-rw-r----- 1 postgres postgres  2640 2024-06-20 08:09 /etc/postgresql/16/main/pg_ident.conf
+-rw-r--r-- 1 postgres postgres 30112 2025-02-11 08:46 /etc/postgresql/16/main/postgresql.conf
+# m h  dom mon dow   command
+30 1 * * * pgbackrest --stanza=main backup
+'''
+
+[[evidence]]
+id = "sessions"
+title = "Oldest open transactions"
+command = "SELECT pid, usename, state, now() - xact_start AS xact_age, left(query, 38) AS query FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 3;"
+asks = ["long running transactions", "idle in transaction", "pg_stat_activity", "old transactions", "who is connected", "stuck queries"]
+role = "red_herring"
+note = "Nothing is older than a few seconds. An old transaction would cause bloat in the tables anyway. It does not keep WAL files."
+output = '''
+  pid   | usename |        state        |    xact_age     |                 query
+--------+---------+---------------------+-----------------+----------------------------------------
+ 211840 | app     | active              | 00:00:02.114093 | SELECT o.id, o.status, sum(l.qty * l.p
+ 211902 | app     | idle in transaction | 00:00:00.018220 | UPDATE orders SET status = $1 WHERE id
+ 211877 | app     | active              | 00:00:00.000912 | INSERT INTO events (customer_id, kind,
+(3 rows)
+'''
+
+[[evidence]]
+id = "load"
+title = "CPU, memory and state of the Postgres service"
+command = "systemctl status postgresql@16-main | head -4; free -h; vmstat 5 3"
+asks = ["is postgres healthy", "cpu", "memory", "is postgres restarting", "top", "load", "service status"]
+role = "red_herring"
+note = "The server is calm and has not restarted since February. It works perfectly until the moment the disk is full."
+output = '''
+postgresql@16-main.service - PostgreSQL Cluster 16-main
+     Loaded: loaded (/lib/systemd/system/postgresql@.service; enabled-runtime; vendor preset: enabled)
+     Active: active (running) since Tue 2025-02-11 08:52:40 UTC; 3 months 29 days ago
+   Main PID: 1179 (postgres)
+               total        used        free      shared  buff/cache   available
+Mem:            62Gi        11Gi       1.2Gi       8.3Gi        50Gi        42Gi
+Swap:             0B          0B          0B
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in    cs us sy id wa st
+ 2  0      0 1258240 188412 52302808    0    0   610  1840 9120 15210  9  2 88  1  0
+ 1  0      0 1257904 188412 52303140    0    0   420  1912 9033 15088  8  2 89  1  0
+ 2  0      0 1257112 188412 52303700    0    0   512  1795 9207 15341  9  2 88  1  0
 '''
 
 [truth]

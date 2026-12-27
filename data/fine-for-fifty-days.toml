@@ -1,0 +1,313 @@
+id = "fine-for-fifty-days"
+title = "The loading board worked for fifty mornings, and then it didn't"
+category = "data"
+difficulty = "hard"
+tags = ["databases", "postgres", "sql", "performance", "logistics"]
+hints = [
+  "Yesterday's board and today's board run the same query on the same amount of data. Compare how Postgres plans to run each of them.",
+  "For today, Postgres expects to find a single row. Find out where it gets that idea, and how old that knowledge is.",
+  "Something refreshes that knowledge after each night's import, but only if enough rows have changed. Work out how many are enough, and why the number is different every day.",
+]
+
+[ticket]
+from = "Hanneke, depot systems"
+body = "The loading board for our depots doesn't open this morning. It just spins and then says it timed out. It has opened in a blink every single morning since we went live. Nobody touched anything, and the drivers are standing next to empty vans."
+
+[impact]
+summary = "24 depots can't see which crates go into which van. Every minute more vans miss their departure."
+sla_minutes = 35
+metrics = [
+  { label = "Vans waiting", start = 180, per_minute = 9, limit = 1500 },
+  { label = "Deliveries that will be late", start = 5400, per_minute = 260, limit = 59871 },
+  { label = "Board timeouts", start = 970, per_minute = 22 },
+]
+beats = [
+  { minute = 6, from = "Depot Utrecht", text = "We're loading from memory now. This will go wrong with the frozen food." },
+  { minute = 16, from = "Hanneke, depot systems", text = "The database has been at 100% CPU since five. Can we just rent a bigger one?" },
+  { minute = 27, from = "Operations director", text = "I have to tell 60,000 customers something at seven. Is this fixed today or not?" },
+]
+
+[client]
+persona = "a practical application developer who looks after the depot software, good with SQL but not with the inner life of Postgres"
+environment = "Online grocery. Postgres 16 on pg-depot-1, 16 cores and 64 GB RAM. Tables deliveries and crates are filled by an import every night at 02:10 with everything that goes out that day. The board runs one query per page load, with a 60 second limit."
+knows = [
+  "The system went live on 23 April. The board has loaded in well under a second every morning until now.",
+  "The import ran on time last night and reported no errors. The volume is as always, about 60,000 deliveries. Delivery slots are capped, so every day is nearly the same, weekends included.",
+  "If you pick yesterday in the date field, the board opens at once. You only just tried that.",
+  "Rows are never changed after the import. What the scanners record goes to a different table.",
+  "The last release of the board was a week ago. Nobody changed the database.",
+  "A colleague who has since left set up the two big tables so that they are looked after every night. You never had to think about it.",
+]
+
+[[evidence]]
+id = "board-log"
+title = "Log of the loading board"
+command = "kubectl logs deploy/depot-board --since=5m | grep -v healthz | tail -4"
+asks = ["application logs", "board logs", "exact error", "what does the client see", "timeout error", "error message"]
+role = "supporting"
+note = "The same request takes 91 ms for yesterday and hits the 60 second limit for today."
+output = '''
+05:43:18 ERROR GET /board?date=2025-06-12 500 60009 ms: ERROR: canceling statement due to statement timeout (SQLSTATE 57014)
+05:43:31 ERROR GET /board?date=2025-06-12 500 60011 ms: ERROR: canceling statement due to statement timeout (SQLSTATE 57014)
+05:43:52 INFO  GET /board?date=2025-06-11 200 91 ms
+05:44:07 ERROR GET /board?date=2025-06-12 500 60008 ms: ERROR: canceling statement due to statement timeout (SQLSTATE 57014)
+'''
+
+[[evidence]]
+id = "query"
+title = "The board's query and the indexes it can use"
+command = "cat queries/board.sql; psql -c \"SELECT indexrelid::regclass AS index, indisvalid, pg_get_indexdef(indexrelid) AS definition FROM pg_index WHERE indrelid IN ('deliveries'::regclass, 'crates'::regclass) ORDER BY 1\""
+asks = ["show me the query", "sql of the board", "indexes", "is an index missing", "table definition", "schema", "invalid index"]
+role = "red_herring"
+note = "A plain query, and every index one would wish for exists and is valid. That is part of the trouble: Postgres has several ways to run this and has to pick one."
+output = '''
+SELECT d.depot_id, count(DISTINCT d.van_id) AS vans, count(DISTINCT d.delivery_id) AS deliveries,
+       count(*) FILTER (WHERE c.zone = 'frozen') AS frozen_crates, sum(c.weight_g) / 1000 AS kg
+FROM deliveries d
+JOIN crates c ON c.delivery_id = d.delivery_id AND c.delivery_date = d.delivery_date
+WHERE d.delivery_date = $1
+GROUP BY d.depot_id ORDER BY d.depot_id;
+
+            index             | indisvalid |                                         definition
+------------------------------+------------+--------------------------------------------------------------------------------------------
+ deliveries_pkey              | t          | CREATE UNIQUE INDEX deliveries_pkey ON public.deliveries USING btree (delivery_id)
+ crates_pkey                  | t          | CREATE UNIQUE INDEX crates_pkey ON public.crates USING btree (crate_id)
+ deliveries_delivery_date_idx | t          | CREATE INDEX deliveries_delivery_date_idx ON public.deliveries USING btree (delivery_date)
+ crates_delivery_date_idx     | t          | CREATE INDEX crates_delivery_date_idx ON public.crates USING btree (delivery_date)
+ crates_delivery_id_idx       | t          | CREATE INDEX crates_delivery_id_idx ON public.crates USING btree (delivery_id)
+(5 rows)
+'''
+
+[[evidence]]
+id = "explain-today"
+title = "EXPLAIN of the board query for today"
+command = "EXPLAIN SELECT ... WHERE d.delivery_date = '2025-06-12' ...;"
+asks = ["explain", "query plan", "explain for today", "execution plan", "why is the query slow", "plan for 2025-06-12"]
+role = "key"
+note = "rows=1 for both tables. If each really had one row, looping over one and reading the other for each would be the cheapest way. With 59,871 and 179,544 rows it means almost eleven billion comparisons."
+output = '''
+ GroupAggregate  (cost=8.92..8.95 rows=1 width=36)
+   Group Key: d.depot_id
+   ->  Sort  (cost=8.92..8.93 rows=1 width=27)
+         Sort Key: d.depot_id, d.van_id
+         ->  Nested Loop  (cost=0.86..8.91 rows=1 width=27)
+               Join Filter: (d.delivery_id = c.delivery_id)
+               ->  Index Scan using deliveries_delivery_date_idx on deliveries d  (cost=0.43..4.45 rows=1 width=20)
+                     Index Cond: (delivery_date = '2025-06-12'::date)
+               ->  Index Scan using crates_delivery_date_idx on crates c  (cost=0.43..4.45 rows=1 width=23)
+                     Index Cond: (delivery_date = '2025-06-12'::date)
+(10 rows)
+'''
+
+[[evidence]]
+id = "explain-yesterday"
+title = "EXPLAIN of the board query for yesterday, with real timings"
+command = "EXPLAIN ANALYZE SELECT ... WHERE d.delivery_date = '2025-06-11' ...;"
+asks = ["explain analyze yesterday", "plan for yesterday", "compare with yesterday", "plan for 2025-06-11", "how does the fast query run"]
+role = "key"
+note = "Same query, same volume, another plan. Here Postgres expects 57,298 rows, finds 59,735, and joins them with a hash table in 79 ms."
+output = '''
+ GroupAggregate  (cost=7986.23..8044.84 rows=24 width=36) (actual time=54.060..75.312 rows=24 loops=1)
+   Group Key: d.depot_id
+   ->  Sort  (cost=7986.23..7994.56 rows=3332 width=27) (actual time=53.058..59.556 rows=179306 loops=1)
+         Sort Key: d.depot_id, d.van_id
+         Sort Method: external merge  Disk: 6680kB
+         ->  Hash Join  (cost=2442.81..7791.27 rows=3332 width=27) (actual time=6.098..27.557 rows=179306 loops=1)
+               Hash Cond: (c.delivery_id = d.delivery_id)
+               ->  Index Scan using crates_delivery_date_idx on crates c  (cost=0.43..4891.01 rows=174433 width=23) (actual time=0.018..7.694 rows=179306 loops=1)
+                     Index Cond: (delivery_date = '2025-06-11'::date)
+               ->  Hash  (cost=1726.15..1726.15 rows=57298 width=20) (actual time=6.051..6.052 rows=59735 loops=1)
+                     Buckets: 65536  Batches: 1  Memory Usage: 3546kB
+                     ->  Index Scan using deliveries_delivery_date_idx on deliveries d  (cost=0.43..1726.15 rows=57298 width=20) (actual time=0.021..3.420 rows=59735 loops=1)
+                           Index Cond: (delivery_date = '2025-06-11'::date)
+ Planning Time: 0.457 ms
+ Execution Time: 79.478 ms
+(15 rows)
+'''
+
+[[evidence]]
+id = "explain-analyze-today"
+title = "EXPLAIN of today's query, with real timings and no time limit"
+command = "SET statement_timeout = 0; EXPLAIN ANALYZE SELECT ... WHERE d.delivery_date = '2025-06-12' ...;   -- started 05:21"
+asks = ["explain analyze today", "run it without the timeout", "how long does it take in the end", "actual rows", "rows removed by filter"]
+role = "supporting"
+note = "It does finish, after 15 minutes. Expected rows=1, actual rows=59871. The inner scan ran 59,871 times and read all of today's crates each time."
+output = '''
+ GroupAggregate  (cost=8.92..8.95 rows=1 width=36) (actual time=920174.403..920196.723 rows=24 loops=1)
+   Group Key: d.depot_id
+   ->  Sort  (cost=8.92..8.93 rows=1 width=27) (actual time=920172.313..920179.622 rows=179544 loops=1)
+         Sort Key: d.depot_id, d.van_id
+         Sort Method: external merge  Disk: 6688kB
+         ->  Nested Loop  (cost=0.86..8.91 rows=1 width=27) (actual time=0.043..919997.241 rows=179544 loops=1)
+               Join Filter: (d.delivery_id = c.delivery_id)
+               Rows Removed by Join Filter: 10749299280
+               ->  Index Scan using deliveries_delivery_date_idx on deliveries d  (cost=0.43..4.45 rows=1 width=20) (actual time=0.024..146.346 rows=59871 loops=1)
+                     Index Cond: (delivery_date = '2025-06-12'::date)
+               ->  Index Scan using crates_delivery_date_idx on crates c  (cost=0.43..4.45 rows=1 width=23) (actual time=0.006..9.832 rows=179544 loops=59871)
+                     Index Cond: (delivery_date = '2025-06-12'::date)
+ Planning Time: 0.893 ms
+ Execution Time: 920197.227 ms
+(14 rows)
+'''
+
+[[evidence]]
+id = "rows-per-day"
+title = "Rows per day in both tables"
+command = "SELECT d.delivery_date, d.n AS deliveries, c.n AS crates FROM (SELECT delivery_date, count(*) n FROM deliveries GROUP BY 1) d JOIN (SELECT delivery_date, count(*) n FROM crates GROUP BY 1) c USING (delivery_date) ORDER BY 1 DESC LIMIT 6;"
+asks = ["how much data is there today", "row counts", "did the import load too much", "duplicates", "data volume", "is there more data than usual", "rows per day"]
+role = "red_herring"
+note = "Today is an ordinary day, neither doubled nor empty. Growing data is the usual suspect when a query turns slow, and here it isn't the volume of the day."
+output = '''
+ delivery_date | deliveries | crates
+---------------+------------+--------
+ 2025-06-12    |      59871 | 179544
+ 2025-06-11    |      59735 | 179306
+ 2025-06-10    |      60355 | 180865
+ 2025-06-09    |      60008 | 179461
+ 2025-06-08    |      59700 | 179248
+ 2025-06-07    |      60203 | 179858
+(6 rows)
+'''
+
+[[evidence]]
+id = "table-stats"
+title = "Row counters and maintenance times of both tables"
+command = "SELECT relname, n_live_tup, n_dead_tup, n_mod_since_analyze, last_autovacuum, last_autoanalyze, autoanalyze_count FROM pg_stat_user_tables WHERE relname IN ('deliveries', 'crates');"
+asks = ["pg_stat_user_tables", "autovacuum", "last analyze", "are statistics up to date", "bloat", "dead tuples", "vacuum", "when was the table analyzed"]
+role = "key"
+note = "The last analyze ran on the night of 11 June. The 59,871 and 179,544 rows of last night's import are exactly the rows that nobody has looked at since. Bloat is no issue: there are no dead rows."
+output = '''
+  relname   | n_live_tup | n_dead_tup | n_mod_since_analyze |        last_autovacuum        |       last_autoanalyze        | autoanalyze_count
+------------+------------+------------+---------------------+-------------------------------+-------------------------------+-------------------
+ deliveries |    3059791 |          0 |               59871 | 2025-06-09 02:12:14.330418+00 | 2025-06-11 02:12:14.207731+00 |                50
+ crates     |    9170912 |          0 |              179544 | 2025-06-09 02:12:18.902755+00 | 2025-06-11 02:12:16.480126+00 |                50
+(2 rows)
+'''
+
+[[evidence]]
+id = "pg-stats"
+title = "pg_stats entries for the date column"
+command = "SELECT tablename, n_distinct, cardinality(most_common_freqs) AS dates_known, (SELECT max(v) FROM unnest(most_common_vals::text::date[]) v) AS newest FROM pg_stats WHERE attname = 'delivery_date';"
+asks = ["pg_stats", "column statistics", "what does the planner know", "most common values", "n_distinct", "histogram", "why does it estimate one row"]
+role = "key"
+note = "Postgres knows 50 dates and believes that they cover the whole table. 12 June isn't among them, so it concludes that there is next to nothing for that day and calculates with one row."
+output = '''
+ tablename  | n_distinct | dates_known |   newest
+------------+------------+-------------+------------
+ deliveries |         50 |          50 | 2025-06-11
+ crates     |         50 |          50 | 2025-06-11
+(2 rows)
+'''
+
+[[evidence]]
+id = "autovacuum-settings"
+title = "Automatic maintenance settings, global and per table"
+command = "SELECT name, setting FROM pg_settings WHERE name ~ '^(log_)?autovacuum(_naptime|_analyze.*|_min.*|)$' ORDER BY 1; SELECT relname, reltuples::bigint, reloptions FROM pg_class WHERE relname IN ('deliveries', 'crates');"
+asks = ["autovacuum settings", "autovacuum_analyze_scale_factor", "analyze threshold", "table options", "reloptions", "is autovacuum on", "when does autoanalyze run", "postgres settings"]
+role = "key"
+note = "An automatic analyze needs more than 50 + 2% of the table in changed rows. That is 60,048 for deliveries and 179,877 for crates. Last night brought 59,871 and 179,544: for the first time not quite enough."
+output = '''
+              name               | setting
+---------------------------------+---------
+ autovacuum                      | on
+ autovacuum_analyze_scale_factor | 0.1
+ autovacuum_analyze_threshold    | 50
+ autovacuum_naptime              | 60
+ log_autovacuum_min_duration     | 0
+(5 rows)
+
+  relname   | reltuples |               reloptions
+------------+-----------+----------------------------------------
+ deliveries |   2999920 | {autovacuum_analyze_scale_factor=0.02}
+ crates     |   8991368 | {autovacuum_analyze_scale_factor=0.02}
+(2 rows)
+'''
+
+[[evidence]]
+id = "pg-log"
+title = "Postgres log of the past nights"
+command = "grep 'automatic analyze' /var/log/postgresql/postgresql-16-main.log | tail -6"
+asks = ["postgres logs", "database logs", "did autovacuum run last night", "what happened during the night", "errors in the database log"]
+role = "supporting"
+note = "Every night at 02:12 both tables were analyzed, up to 11 June. On 12 June there is no entry, and no error either. It didn't fail, it wasn't started."
+output = '''
+2025-06-09 02:12:17.118 UTC [71204] LOG:  automatic analyze of table "depot.public.deliveries"
+2025-06-09 02:12:19.402 UTC [71204] LOG:  automatic analyze of table "depot.public.crates"
+2025-06-10 02:12:15.660 UTC [79933] LOG:  automatic analyze of table "depot.public.deliveries"
+2025-06-10 02:12:17.931 UTC [79933] LOG:  automatic analyze of table "depot.public.crates"
+2025-06-11 02:12:14.207 UTC [88120] LOG:  automatic analyze of table "depot.public.deliveries"
+2025-06-11 02:12:16.480 UTC [88120] LOG:  automatic analyze of table "depot.public.crates"
+'''
+
+[[evidence]]
+id = "activity"
+title = "Running queries and what they wait for"
+command = "SELECT state, wait_event_type, wait_event, count(*), max(now() - query_start) AS longest FROM pg_stat_activity WHERE backend_type = 'client backend' AND state <> 'idle' GROUP BY 1, 2, 3;"
+asks = ["pg_stat_activity", "locks", "is something blocking", "running queries", "long running queries", "wait events"]
+role = "red_herring"
+note = "Nobody waits for a lock or for the disk. All 22 sessions are the board, each busy on a CPU until the limit ends it."
+output = '''
+ state  | wait_event_type | wait_event | count |     longest
+--------+-----------------+------------+-------+-----------------
+ active |                 |            |    22 | 00:00:59.418830
+(1 row)
+'''
+
+[[evidence]]
+id = "load"
+title = "CPU, memory and disk of the database server"
+command = "ssh pg-depot-1 'uptime; vmstat 1 3'"
+asks = ["cpu", "is the server overloaded", "load average", "memory", "disk io", "vmstat", "top", "restarts", "uptime"]
+role = "red_herring"
+note = "All 16 cores are busy, with data that is entirely in memory. This is the result of the slow query, not its cause: 22 screens keep asking, and each attempt burns a core for a minute."
+output = '''
+ 05:44:30 up 74 days, 18:07,  1 user,  load average: 21.86, 21.40, 18.92
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in    cs us sy id wa st
+22  0      0 21804112 214880 40118208    0    0     0    36 4212  2903 99  1  0  0  0
+23  0      0 21803908 214880 40118208    0    0     0    12 4188  2871 99  1  0  0  0
+22  0      0 21803908 214880 40118212    0    0     0    20 4201  2894 99  1  0  0  0
+'''
+
+[[evidence]]
+id = "import-and-changes"
+title = "Import log of last night and recent changes"
+command = "tail -5 /var/log/depot-import/2025-06-12.log; deployctl history depot-board pg-depot-1 --max 3"
+asks = ["what changed", "recent deploys", "import log", "nightly job", "did the import fail", "cron", "last release", "was postgres upgraded"]
+role = "red_herring"
+note = "A normal import and no changes. The import ends without an ANALYZE of its own and relies on Postgres to do it."
+output = '''
+02:10:00 import for 2025-06-12 started
+02:10:41 deliveries: 59871 rows copied
+02:11:29 crates: 179544 rows copied
+02:11:29 committed
+02:11:29 import finished, 0 errors
+
+2025-06-05 13:02  depot-board  v2.3.1   larger font on the van list
+2025-05-22 10:47  depot-board  v2.3.0   dark mode
+2025-04-23 05:00  pg-depot-1   production start
+'''
+
+[truth]
+root_cause = "Postgres runs an automatic analyze when more than 50 + 2% of a table's rows have changed. Each night adds the same 60,000 deliveries, but the table grows, and so does the 2%. After 50 days it is 60,048 rows, and last night's 59,871 were not enough. So the statistics don't contain 12 June. The planner expects one row for today, chooses a nested loop, and compares 59,871 deliveries with 179,544 crates one by one."
+chain = [
+  "The import adds a nearly constant number of rows for one new date each night.",
+  "autovacuum_analyze_scale_factor = 0.02 makes the threshold grow with the table. On night 51 it passed the size of a daily import, for both tables.",
+  "No analyze ran, and the list of known dates ends on 11 June.",
+  "For a date it doesn't know, in a list it believes to be complete, the planner calculates with one row, and a nested loop over two date indexes looks free.",
+  "The real row counts turn that into 10.7 billion comparisons, about 15 minutes per page load, and all the retries take every CPU core.",
+]
+fixes = [
+  "Run ANALYZE deliveries, crates. It takes seconds, and the next page load uses a hash join again and is back under 100 ms.",
+  "End the import with that ANALYZE, so it no longer depends on a threshold. Whoever loads data in bulk should always do that.",
+  "Or make the threshold fixed for these tables: autovacuum_analyze_scale_factor = 0 and autovacuum_analyze_threshold = 10000.",
+]
+bad_fixes = [
+  { fix = "Wait and see whether it is gone tomorrow", why = "it would be, because two nights together pass the threshold. The day after it is back, and from then on it fails every other day" },
+  { fix = "Raise the 60 second limit", why = "the query needs 15 minutes, and more of them would run at the same time" },
+  { fix = "Rent a bigger server", why = "faster cores still have to do 10.7 billion comparisons for each page load" },
+  { fix = "Restart Postgres", why = "it plans with the same stored statistics after the restart" },
+  { fix = "Run VACUUM FULL", why = "it locks and rewrites both tables, and doesn't refresh what the planner knows about the dates" },
+]
+lesson = "A threshold in percent gets rarer as a table grows. If a job loads the data that everybody will ask for next, let the job run ANALYZE itself."
+spoilers = ["statistic", "analyze", "stale", "estimate", "planner", "query plan", "nested loop", "scale factor", "threshold", "autovacuum"]

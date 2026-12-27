@@ -1,0 +1,315 @@
+id = "one-merchant-in-twelve"
+title = "One merchant in twelve stopped getting paid"
+category = "data"
+difficulty = "expert"
+tags = ["kafka", "queues", "streaming", "payments", "java"]
+hints = [
+  "Eleven partitions flow and one stands still, although its messages can be read with a console tool. Find out how the gateway reads differently from that tool.",
+  "The gateway only gets to see what is finished. Look for something on partition 7 that began in the night and was never finished.",
+  "Ask the leader of the partition and the transaction coordinator about the same producer. One of them believes the matter is closed.",
+]
+
+[ticket]
+from = "Oluwaseun, merchant payouts"
+body = "Since last night some merchants don't get their payouts, and others get theirs within seconds. It's always the same ones, about one in twelve. There are no errors and no failed transfers. The money just never leaves. I checked, and their payouts are in Kafka."
+
+[impact]
+summary = "2,600 merchants are waiting for their money. Contracts promise payouts within an hour."
+sla_minutes = 45
+metrics = [
+  { label = "Payouts waiting", start = 24290, per_minute = 66 },
+  { label = "Money held back", prefix = "$", start = 4517900, per_minute = 12300 },
+  { label = "Merchants who called", start = 188, per_minute = 1.6 },
+]
+beats = [
+  { minute = 8, from = "Merchant support", text = "A bakery chain can't pay its suppliers today. They want to know if we're insolvent." },
+  { minute = 19, from = "Oluwaseun, merchant payouts", text = "I could skip the gateway to the newest message on that partition, just to get it going again. Good idea?" },
+  { minute = 32, from = "Compliance", text = "If this goes past ten o'clock we have to report it to the regulator. Will it?" },
+]
+
+[client]
+persona = "a calm senior backend developer who has run Kafka consumers for years, but has never had to look at how brokers handle transactions"
+environment = "Kafka 3.5.2, three brokers (KRaft). Topic payouts with 12 partitions, keyed by merchant id. Six settler pods write to it in transactions. Four bank-gateway pods (consumer group bank-gateway, Java) read it and send one transfer per message to the bank."
+knows = [
+  "The last transfer for an affected merchant went out at 03:12 last night. All the others are paid normally.",
+  "The affected merchants all have their payouts on partition 7.",
+  "You restarted all gateway pods at 07:40. Partition 7 went to another pod, and that one doesn't get anything from it either.",
+  "Nothing was released this week, neither the settler nor the gateway.",
+  "The network team replaced a switch during the night. They reported 40 seconds of packet loss for one rack, and after that everything was fine.",
+  "The dashboard of the gateway shows a lag of zero for all partitions. That's why no alarm went off.",
+  "Paying somebody twice would be worse than paying late.",
+]
+
+[[evidence]]
+id = "gateway-log"
+title = "Log of the gateway pod that owns partition 7"
+command = "kubectl logs bank-gateway-1 --since-time=2025-06-12T09:20:00Z | tail -5; kubectl logs bank-gateway-1 | grep -c -E 'WARN|ERROR'"
+asks = ["gateway logs", "consumer logs", "application logs", "errors in the consumer", "what does the consumer do", "exceptions", "is the consumer stuck"]
+role = "supporting"
+note = "It works for partitions 6 and 8 and never mentions 7. No error, no retry: the consumer polls and simply isn't given anything for that partition."
+output = '''
+09:20:26.310 INFO  poll records=3 partitions=[payouts-6, payouts-8]
+09:20:26.512 INFO  transfers sent=3 failed=0 committed payouts-6@47990227 payouts-8@48310916
+09:20:27.518 INFO  poll records=2 partitions=[payouts-8]
+09:20:27.690 INFO  transfers sent=2 failed=0 committed payouts-8@48310920
+09:20:28.698 INFO  poll records=0
+0
+'''
+
+[[evidence]]
+id = "group-lag"
+title = "Consumer group as Kafka sees it"
+command = "kafka-consumer-groups.sh --bootstrap-server kafka-1:9092 --describe --group bank-gateway"
+asks = ["consumer lag", "kafka-consumer-groups", "describe consumer group", "offsets", "is partition 7 consumed", "committed offset"]
+role = "supporting"
+note = "Partition 7 has an owner, and its position hasn't moved from 48120441. This tool counts up to the end of the log and shows a lag of 48574, where the gateway itself reports zero."
+output = '''
+GROUP           TOPIC           PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG             CONSUMER-ID                                          HOST            CLIENT-ID
+bank-gateway    payouts         6          47990227        47990229        2               bank-gateway-1-5c1f0a7e-6b0d-4a51-9f0e-2f7be6d1c9a4  /10.4.1.23      bank-gateway-1
+bank-gateway    payouts         7          48120441        48169015        48574           bank-gateway-1-5c1f0a7e-6b0d-4a51-9f0e-2f7be6d1c9a4  /10.4.1.23      bank-gateway-1
+bank-gateway    payouts         8          48310920        48310920        0               bank-gateway-1-5c1f0a7e-6b0d-4a51-9f0e-2f7be6d1c9a4  /10.4.1.23      bank-gateway-1
+bank-gateway    payouts         0          48204411        48204413        2               bank-gateway-0-e2b7c6d8-13f5-4c0c-8a77-90a1d4c3b2f6  /10.4.2.17      bank-gateway-0
+(8 more partitions, all with a lag between 0 and 6)
+'''
+
+[[evidence]]
+id = "client-lag"
+title = "Lag as the gateway itself reports it"
+command = "kafka_consumer_fetch_manager_records_lag{group=\"bank-gateway\"}"
+asks = ["lag on the dashboard", "records-lag", "consumer metrics", "why was there no alarm", "gateway dashboard", "grafana lag"]
+role = "supporting"
+note = "Zero for partition 7 is no bug in the dashboard. A consumer that reads only committed data measures its distance to the last stable offset, and it has reached that."
+output = '''
+{client_id="bank-gateway-1", topic="payouts", partition="6"}    2
+{client_id="bank-gateway-1", topic="payouts", partition="7"}    0
+{client_id="bank-gateway-1", topic="payouts", partition="8"}    0
+{client_id="bank-gateway-0", topic="payouts", partition="0"}    2
+{client_id="bank-gateway-0", topic="payouts", partition="1"}    0
+'''
+
+[[evidence]]
+id = "gateway-config"
+title = "Consumer settings of the gateway"
+command = "kubectl logs bank-gateway-1 | grep -A60 'ConsumerConfig values' | egrep 'isolation|auto.offset|enable.auto|group.id|max.poll|partition.assign'"
+asks = ["consumer config", "isolation level", "gateway config", "read_committed", "auto.offset.reset", "consumer settings"]
+role = "key"
+note = "With read_committed a consumer never gets past the first transaction that is still open, not even to messages of other producers behind it. One open transaction is enough to hold up a partition."
+output = '''
+	auto.offset.reset = none
+	enable.auto.commit = false
+	group.id = bank-gateway
+	isolation.level = read_committed
+	max.poll.interval.ms = 300000
+	max.poll.records = 200
+	partition.assignment.strategy = [class org.apache.kafka.clients.consumer.RangeAssignor]
+'''
+
+[[evidence]]
+id = "raw-messages"
+title = "Messages on partition 7, read with the console consumer"
+command = "kafka-console-consumer.sh --bootstrap-server kafka-1:9092 --topic payouts --partition 7 --offset 48120441 --max-messages 4 --property print.timestamp=true --property print.partition=true --property print.offset=true --property print.key=true"
+asks = ["read the messages", "console consumer", "poison pill", "is a message corrupt", "look at the stuck message", "message content", "what is at that offset", "is the data in kafka"]
+role = "red_herring"
+note = "All valid messages, so it isn't a broken one that stops the gateway. The console consumer reads uncommitted data by default, so it doesn't stop where the gateway does. The first one is odd, though: its timestamp is almost a minute older than its neighbour's, and its payout appears a second time right after."
+output = '''
+CreateTime:1749697900212	Partition:7	Offset:48120441	m_20871	{"payout":"po_7f31c0","amount":21940,"currency":"EUR","batch":"st-20250612-031140"}
+CreateTime:1749697952054	Partition:7	Offset:48120442	m_11402	{"payout":"po_7f3a18","amount":8815,"currency":"EUR","batch":"st-20250612-031231"}
+CreateTime:1749697952166	Partition:7	Offset:48120444	m_20871	{"payout":"po_7f31c0","amount":21940,"currency":"EUR","batch":"st-20250612-031140"}
+CreateTime:1749697953310	Partition:7	Offset:48120446	m_33019	{"payout":"po_7f3a92","amount":130275,"currency":"EUR","batch":"st-20250612-031232"}
+Processed a total of 4 messages
+'''
+
+[[evidence]]
+id = "topic-health"
+title = "Topic health and broker metrics per partition"
+command = "kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --topic payouts | sed -n '1p;8,10p'; kafka-topics.sh --bootstrap-server kafka-1:9092 --describe --under-replicated-partitions; kafka_cluster_partition_laststableoffsetlag{topic=\"payouts\"}"
+asks = ["is kafka healthy", "broker status", "under replicated partitions", "isr", "partition leader", "last stable offset", "broker metrics", "describe topic"]
+role = "supporting"
+note = "All replicas are in sync and there is a leader, so the partition is healthy. The last metric is the one to look at: the end of finished transactions on partition 7 is 48574 messages behind the end of the log."
+output = '''
+Topic: payouts	TopicId: gbH4ElTpQ6e8C1a0GyUt-A	PartitionCount: 12	ReplicationFactor: 3	Configs: min.insync.replicas=2,retention.ms=1209600000
+	Topic: payouts	Partition: 6	Leader: 3	Replicas: 3,1,2	Isr: 3,1,2
+	Topic: payouts	Partition: 7	Leader: 2	Replicas: 2,3,1	Isr: 2,3,1
+	Topic: payouts	Partition: 8	Leader: 1	Replicas: 1,2,3	Isr: 1,2,3
+
+(no under-replicated partitions)
+
+{partition="6"}         2
+{partition="7"}     48574
+{partition="8"}         0
+{partition="9"}         4
+(the others: 0 to 6)
+'''
+
+[[evidence]]
+id = "producers"
+title = "Producers known to partition 7"
+command = "kafka-transactions.sh --bootstrap-server kafka-1:9092 describe-producers --topic payouts --partition 7   # at 09:20:30"
+asks = ["describe-producers", "open transactions on the partition", "kafka-transactions", "producer state", "who writes to partition 7", "transaction start offset"]
+role = "key"
+note = "Producer 71004 has had a transaction open since offset 48120441, exactly where the gateway stopped. Its last sign of life is from 03:11:40. All the others come and go within a second or so."
+output = '''
+ProducerId	ProducerEpoch	LatestCoordinatorEpoch	LastSequence	LastTimestamp	CurrentTransactionStartOffset
+71004     	0            	38                    	90418       	1749697900212	48120441
+71006     	0            	38                    	94207      	1749720029788	None
+71007     	0            	41                    	93911      	1749720029345	None
+71008     	0            	38                    	94340      	1749720029910	None
+71009     	0            	40                    	94055      	1749720028590	None
+71010     	0            	41                    	93786      	1749720029623	None
+71012     	0            	40                    	4061       	1749720027952	None
+'''
+
+[[evidence]]
+id = "coordinator"
+title = "What the transaction coordinator says"
+command = "kafka-transactions.sh --bootstrap-server kafka-1:9092 describe --transactional-id settler-6e1f0c7a-52d4-4b7e-9d0a-1c8a7be0f3d2; kafka-transactions.sh --bootstrap-server kafka-1:9092 find-hanging --broker-id 2"
+asks = ["transaction coordinator", "transaction state", "find-hanging", "hanging transactions", "describe transactional id", "is the transaction still open", "transaction timeout"]
+role = "key"
+note = "The coordinator regards the transaction as over: state Empty, no partitions. It will therefore never write an end marker to partition 7, and the 60 second timeout doesn't apply, because it only covers transactions the coordinator knows of. find-hanging looks for exactly this contradiction."
+output = '''
+CoordinatorId	TransactionalId                             	ProducerId	ProducerEpoch	TransactionState	TransactionTimeoutMs	CurrentTransactionStartTimeMs	TransactionDurationMs	TopicPartitions
+1            	settler-6e1f0c7a-52d4-4b7e-9d0a-1c8a7be0f3d2	71004     	1            	Empty           	60000               	1749697930633                	22099367
+
+Topic  	Partition	ProducerId	ProducerEpoch	CoordinatorEpoch	StartOffset	LastTimestamp	Duration(min)
+payouts	7        	71004     	0            	38              	48120441   	1749697900212	368
+'''
+
+[[evidence]]
+id = "log-segment"
+title = "Partition 7 on disk, around the place where it stopped"
+command = "kafka-dump-log.sh --deep-iteration --files /var/lib/kafka/payouts-7/00000000000048000000.log | grep -A1 --no-group-separator 'producerId: 71004 ' | tail -8"
+asks = ["kafka-dump-log", "log segment", "control records", "abort marker", "look at the log on the broker", "transaction markers"]
+role = "supporting"
+note = "The order tells the story. First the ABORT marker of producer 71004, and 44 offsets later a message of the same producer that had been created half a minute before the marker. The broker took it for the beginning of a new transaction."
+output = '''
+baseOffset: 48120329 lastOffset: 48120329 count: 1 baseSequence: 90417 lastSequence: 90417 producerId: 71004 producerEpoch: 0 partitionLeaderEpoch: 57 isTransactional: true isControl: false deleteHorizonMs: OptionalLong.empty position: 14439480 CreateTime: 1749697898902 size: 160 magic: 2 compresscodec: none crc: 3319403897 isvalid: true
+| offset: 48120329 CreateTime: 1749697898902 keySize: 7 valueSize: 83 sequence: 90417 headerKeys: []
+baseOffset: 48120330 lastOffset: 48120330 count: 1 baseSequence: -1 lastSequence: -1 producerId: 71004 producerEpoch: 0 partitionLeaderEpoch: 57 isTransactional: true isControl: true deleteHorizonMs: OptionalLong.empty position: 14439640 CreateTime: 1749697899007 size: 78 magic: 2 compresscodec: none crc: 1514613048 isvalid: true
+| offset: 48120330 CreateTime: 1749697899007 keySize: 4 valueSize: 6 sequence: -1 headerKeys: [] endTxnMarker: COMMIT coordinatorEpoch: 38
+baseOffset: 48120397 lastOffset: 48120397 count: 1 baseSequence: -1 lastSequence: -1 producerId: 71004 producerEpoch: 0 partitionLeaderEpoch: 57 isTransactional: true isControl: true deleteHorizonMs: OptionalLong.empty position: 14447572 CreateTime: 1749697930601 size: 78 magic: 2 compresscodec: none crc: 2314721547 isvalid: true
+| offset: 48120397 CreateTime: 1749697930601 keySize: 4 valueSize: 6 sequence: -1 headerKeys: [] endTxnMarker: ABORT coordinatorEpoch: 38
+baseOffset: 48120441 lastOffset: 48120441 count: 1 baseSequence: 90418 lastSequence: 90418 producerId: 71004 producerEpoch: 0 partitionLeaderEpoch: 57 isTransactional: true isControl: false deleteHorizonMs: OptionalLong.empty position: 14452808 CreateTime: 1749697900212 size: 160 magic: 2 compresscodec: none crc: 925229220 isvalid: true
+| offset: 48120441 CreateTime: 1749697900212 keySize: 7 valueSize: 83 sequence: 90418 headerKeys: []
+'''
+
+[[evidence]]
+id = "settler-log"
+title = "Settler log from the time it stopped"
+command = "kubectl logs settler-2 --previous | tail -6; kubectl logs settler-2 | grep -v metrics | head -4"
+asks = ["settler logs", "producer logs", "what happened at 03:12", "what happened during the night", "producer errors", "did the settler crash", "settler restarts"]
+role = "key"
+note = "The write to partition 7 got no answer. After 30 seconds the settler gave up, aborted correctly, restarted, and wrote the same payouts again under a new id. Everything it did was right. But 'no answer' doesn't mean that the request is gone."
+output = '''
+03:11:40.209 INFO  batch st-20250612-031140: 9 payouts, partitions [2, 7, 9]
+03:11:50.233 INFO  [Producer clientId=settler-6e1f0c7a, transactionalId=settler-6e1f0c7a-52d4-4b7e-9d0a-1c8a7be0f3d2] Disconnecting from node 2 due to request timeout.
+03:11:50.234 WARN  [Producer clientId=settler-6e1f0c7a, transactionalId=settler-6e1f0c7a-52d4-4b7e-9d0a-1c8a7be0f3d2] Got error produce response with correlation id 5120 on topic-partition payouts-7, retrying (2147483646 attempts left). Error: NETWORK_EXCEPTION. Error Message: Disconnected from node 2
+03:12:01.108 INFO  [Producer clientId=settler-6e1f0c7a, transactionalId=settler-6e1f0c7a-52d4-4b7e-9d0a-1c8a7be0f3d2] Disconnecting from node 2 due to socket connection setup timeout. The timeout value is 10784 ms.
+03:12:10.219 ERROR batch st-20250612-031140 failed: org.apache.kafka.common.errors.TimeoutException: Expiring 1 record(s) for payouts-7:30007 ms has passed since batch creation
+03:12:10.634 INFO  transaction aborted, exiting so that the batch is done again after a restart
+03:12:14.870 INFO  settler starting, transactional.id=settler-b90d2f4e-0a37-4c1b-8e65-7d3c9f21aa58
+03:12:15.391 INFO  [Producer clientId=settler-b90d2f4e, transactionalId=settler-b90d2f4e-0a37-4c1b-8e65-7d3c9f21aa58] ProducerId set to 71012 with epoch 0
+03:12:32.160 INFO  batch st-20250612-031140: 9 payouts, partitions [2, 7, 9]
+03:12:32.290 INFO  batch st-20250612-031140 committed
+'''
+
+[[evidence]]
+id = "settler-config"
+title = "Producer settings of the settler"
+command = "sed -n '22,33p' settler/src/main/java/settle/ProducerFactory.java"
+asks = ["producer config", "transactional.id", "settler config", "delivery timeout", "transaction.timeout.ms", "settler code", "acks", "idempotence"]
+role = "supporting"
+note = "The settings are defensible. The random id has a side effect: after a restart nobody writes as producer 71004 any more, so no later marker ends its transaction by accident."
+output = '''
+22  Properties p = new Properties();
+23  p.put("bootstrap.servers", env("KAFKA"));
+24  String id = "settler-" + UUID.randomUUID();
+25  p.put("transactional.id", id);
+26  p.put("client.id", id.substring(0, 16));
+27  p.put("acks", "all");
+28  p.put("request.timeout.ms", "10000");
+29  p.put("delivery.timeout.ms", "30000");
+30  p.put("transaction.timeout.ms", "60000");
+31  p.put("key.serializer", StringSerializer.class);
+32  p.put("value.serializer", StringSerializer.class);
+33  return new KafkaProducer<>(p);
+'''
+
+[[evidence]]
+id = "changes"
+title = "Changes and maintenance in the past days"
+command = "opsctl changes --since 2025-06-09"
+asks = ["what changed", "recent deploys", "maintenance", "network incident", "what did the network team do", "recent changes"]
+role = "supporting"
+note = "Forty seconds of packet loss between one rack and broker 2, at the very time when partition 7 got stuck. The network has been fine since then. What it left behind has not."
+output = '''
+2025-06-09 11:15  reporting   v4.2 released
+2025-06-11 15:30  kafka       weekly review: no alerts, versions unchanged (3.5.2 since October)
+2025-06-12 03:10  network     switch replaced in rack 4 (hosts of settler-2, settler-5)
+                              03:11:39 - 03:12:19 packet loss rack 4 <-> rack 2 (kafka-2)
+                              03:12:19 traffic normal, closed at 03:30
+'''
+
+[[evidence]]
+id = "pods"
+title = "Gateway and settler pods"
+command = "kubectl get pods -l 'app in (bank-gateway, settler)'; kubectl top pods -l app=bank-gateway"
+asks = ["are the pods restarting", "pod status", "gateway cpu", "memory", "kubectl get pods", "crash loop", "settler status"]
+role = "red_herring"
+note = "The gateways are young because of the manual restart, and they are nearly idle. The one restart of settler-2 happened six hours ago, and it has worked well since."
+output = '''
+NAME             READY   STATUS    RESTARTS       AGE
+bank-gateway-0   1/1     Running   0              100m
+bank-gateway-1   1/1     Running   0              100m
+bank-gateway-2   1/1     Running   0              99m
+bank-gateway-3   1/1     Running   0              99m
+settler-0        1/1     Running   0              6d5h
+settler-1        1/1     Running   0              6d5h
+settler-2        1/1     Running   1 (6h8m ago)   6d5h
+settler-3        1/1     Running   0              6d5h
+settler-4        1/1     Running   0              6d5h
+settler-5        1/1     Running   0              6d5h
+NAME             CPU(cores)   MEMORY(bytes)
+bank-gateway-0   44m          512Mi
+bank-gateway-1   31m          498Mi
+bank-gateway-2   46m          507Mi
+bank-gateway-3   43m          515Mi
+'''
+
+[[evidence]]
+id = "bank-api"
+title = "Answers of the bank's API"
+command = "sum by (status) (increase(bank_transfer_requests_total[6h]))"
+asks = ["bank api", "are transfers rejected", "http status codes", "bank errors", "does the bank refuse them", "rate limit", "is the bank down"]
+role = "red_herring"
+note = "The bank accepts all it is sent. For the affected merchants nothing is sent at all, so the problem lies before this point."
+output = '''
+{status="201"}    260912
+{status="4xx"}         0
+{status="5xx"}         3
+{status="timeout"}     1
+'''
+
+[truth]
+root_cause = "A hanging transaction on partition 7. During the packet loss a write of settler-2 got stuck on its way to broker 2. The settler gave up and aborted, and the abort marker was written. Then the stuck write arrived after all. Kafka 3.5 accepts it, because producer id, epoch and sequence number fit, and treats it as the start of a new transaction that the coordinator knows nothing about. Nobody will ever end it, and the gateway, which reads with read_committed, can't get past it."
+chain = [
+  "At 03:11:39 packets between the settler's rack and broker 2 got lost. The write to partition 7 hung in the network stack of the sender.",
+  "After 30 seconds the settler aborted its transaction. The coordinator, on another broker, wrote ABORT markers to all partitions involved and closed the matter.",
+  "At 03:12:31 the sender's kernel delivered the old request. The broker appended it at offset 48120441, behind the marker, with the same producer id and epoch.",
+  "The last stable offset of partition 7 can't move past an open transaction. Everything written since then is there, but invisible for read_committed.",
+  "The transaction timeout is enforced by the coordinator, and it has no open transaction on record. Restarting clients or brokers changes nothing.",
+]
+fixes = [
+  "Abort the hanging transaction on the broker: kafka-transactions.sh abort --topic payouts --partition 7 --start-offset 48120441. The gateway then receives the whole backlog. The stray message stays hidden, and its payout is sent once, from the committed copy at offset 48120444.",
+  "Tell the bank before you do it: about 24,000 transfers will go out in a short time.",
+  "Upgrade the brokers. Since 3.6 they check with the coordinator before they accept the first write of a transaction, and the transaction protocol of 4.0 closes the gap by raising the epoch after each transaction.",
+  "Alert on the broker metric LastStableOffsetLag, and run kafka-transactions.sh find-hanging regularly. The lag that a read_committed consumer reports can't show this.",
+]
+bad_fixes = [
+  { fix = "Switch the gateway to read_uncommitted", why = "it would also send the payouts of aborted transactions. The one at the start of the backlog would be paid twice" },
+  { fix = "Skip partition 7 to the newest offset", why = "it drops more than 24,000 payouts and doesn't even help. The gateway still gets nothing before the old transaction is ended" },
+  { fix = "Restart the gateway or the brokers", why = "the open transaction is part of the partition's log. Brokers restore it when they start" },
+  { fix = "Wait for the transaction timeout", why = "it only ends transactions that the coordinator knows about, and for it this one ended at 03:12" },
+  { fix = "Add partitions to the topic", why = "it moves merchants to other partitions, breaks their order, and leaves the backlog where it is" },
+]
+lesson = "With read_committed a single unfinished transaction hides everything behind it. If a partition is stuck without an error, compare the last stable offset with the end of the log."
+spoilers = ["hanging", "read_committed", "isolation", "stable offset", "abort", "open transaction", "unfinished", "late write"]
