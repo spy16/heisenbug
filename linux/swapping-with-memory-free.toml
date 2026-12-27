@@ -1,0 +1,364 @@
+id = "swapping-with-memory-free"
+title = "The server is swapping with 116 GB of memory free"
+category = "linux"
+difficulty = "expert"
+tags = ["linux", "memory", "swap", "mysql", "databases", "performance"]
+
+hints = [
+  "116 GB is free on the machine. Ask whether MySQL is allowed to use any of it.",
+  "Linux has one memory cleaning thread per bank of memory. One of them is working flat out while the other is asleep.",
+  "Look at memory per NUMA node, then at everything in the service definition that decides where mysqld may run and allocate.",
+]
+
+[ticket]
+from = "Mathilde, database team"
+body = "Our MySQL primary is swapping, and it has 116 GB of free memory. Queries that take a millisecond suddenly take half a second, in waves, since yesterday evening. We already set swappiness to 1 and it changed nothing. I've been doing this for fifteen years and I have no idea why Linux would do this."
+
+[impact]
+summary = "The shop slows to a crawl in waves. Customers leave with full baskets."
+sla_minutes = 45
+metrics = [
+  { label = "Abandoned baskets", start = 2350, per_minute = 9 },
+  { label = "p99 query time", suffix = " ms", start = 410, per_minute = 4, limit = 700 },
+]
+beats = [
+  { minute = 8, from = "Tobias, infrastructure on call", text = "I could just turn swap off. With 116 GB free nothing can go wrong, right? Say the word." },
+  { minute = 20, from = "Head of e-commerce", text = "The waves are getting longer. What do you need from me? Money? Hardware? I can get you more memory by tonight." },
+  { minute = 34, from = "Mathilde, database team", text = "If you want me to restart MySQL, tell me now. It takes most of a day until the cache is warm again." },
+]
+
+[client]
+persona = "a very experienced database administrator, precise and a little annoyed, who knows MySQL deeply and Linux memory management only in general"
+environment = "db-1: bare-metal server with two 16-core CPUs and 256 GB RAM. Ubuntu 22.04, kernel 5.15, MySQL 8.0 as the primary of an online shop. Data is on NVMe. A 16 GB swap file is on the boot SSD. db-2 is a replica on identical hardware."
+knows = [
+  "It began yesterday, Wednesday, between 19:00 and 20:00. Nothing was changed at that time.",
+  "On Tuesday night at 23:30 you raised the InnoDB buffer pool from 72 GB to 120 GB and restarted MySQL. There was so much free memory, and 120 GB is less than half of the machine. All of Wednesday it ran beautifully.",
+  "db-2 got the same MySQL configuration on the same night, and it has never touched its swap.",
+  "Setting vm.swappiness to 1 this morning made no difference at all.",
+  "A consultant spent two days on db-1 in March and made it about 9% faster. You have his report, but you never read the details. db-2 only serves reports, so he did not touch that one.",
+  "Traffic is normal, and there is no new query or release.",
+  "The boot disk was replaced last year. It is fast enough for the operating system, but it was never meant for heavy use.",
+]
+
+[[evidence]]
+id = "free"
+title = "Memory and swap overview"
+command = "free -m; swapon --show"
+asks = ["free", "free memory", "how much memory is used", "swap usage", "is it out of memory"]
+role = "supporting"
+note = "Both things are true at once: 118,946 MB free and 9,340 MB swapped out. The kernel only does that when the free memory is of no use to whoever needs it."
+output = '''
+               total        used        free      shared  buff/cache   available
+Mem:          257672      126824      118946          14       11902      128611
+Swap:          16383        9340        7043
+
+NAME      TYPE SIZE USED PRIO
+/swap.img file  16G 9.1G   -2
+'''
+
+[[evidence]]
+id = "vmstat"
+title = "Swap traffic and CPU during a wave"
+command = "vmstat -w 1 5"
+asks = ["vmstat", "is it swapping right now", "swap in and out", "io wait", "si so"]
+role = "supporting"
+note = "Pages go out and come back at more than 10 MB/s each way, while 116 GB stays free and never shrinks. It throws out pages that it needs again a moment later."
+output = '''
+--procs-- -----------------------memory---------------------- ---swap-- -----io---- -system-- --------cpu--------
+   r    b         swpd         free         buff        cache   si   so    bi    bo   in   cs  us  sy  id  wa  st
+  15    4      9564160    121800704       214016     11973632 13648 13220 48527 55542 98120 187441  21   3  75   1   0
+  17    6      9563904    121800192       214016     11973640 14012 13756 49210 56118 99874 190226  21   3  75   1   0
+  14    3      9564416    121801216       214016     11973640 12880 13392 47035 55204 96410 185018  21   3  75   1   0
+  16    7      9564672    121800448       214020     11973648 14336 14592 50112 57344 99102 191557  22   3  74   1   0
+  13    2      9564160    121800960       214020     11973648  9216  8704 43008 50176 95336 183902  21   2  76   1   0
+'''
+
+[[evidence]]
+id = "top"
+title = "Busiest processes and kernel threads"
+command = "top -b -n 1 | grep -E 'top|Cpu|MiB|PID|mysqld|kswapd'"
+asks = ["top", "cpu usage", "kswapd", "which process uses the cpu", "kernel threads", "load"]
+role = "key"
+note = "There is one kswapd per memory node, and it only works when its own node runs short. kswapd0 is at 71% and kswapd1 has hardly run in 97 days. So the shortage is on one half of the machine only."
+output = '''
+top - 10:24:31 up 97 days,  6:12,  2 users,  load average: 17.41, 16.87, 17.02
+%Cpu(s): 21.1 us,  2.9 sy,  0.0 ni, 74.7 id,  1.2 wa,  0.0 hi,  0.1 si,  0.0 st
+MiB Mem : 257672.0 total, 118946.2 free, 126823.6 used,  11902.2 buff/cache
+MiB Swap:  16384.0 total,   7043.9 free,   9340.1 used. 128611.4 avail Mem
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 482117 mysql     20   0  141.8g 118.3g  36412 S  1391  47.0  20411:37 mysqld
+    447 root      20   0       0      0      0 R  71.4   0.0 554:12.07 kswapd0
+    448 root      20   0       0      0      0 S   0.0   0.0   0:00.41 kswapd1
+'''
+
+[[evidence]]
+id = "swapped"
+title = "Who has been swapped out"
+command = "for f in /proc/[0-9]*/status; do awk '/^Name|^VmSwap/ {printf \"%s \", $2} END {print \"\"}' $f; done | sort -k2 -rn | head -5"
+asks = ["what is in swap", "which process is swapped", "VmSwap", "smem"]
+role = "supporting"
+note = "Nearly all of it is mysqld: 9,112 MB of a process that is using that memory right now."
+output = '''
+mysqld 9330688 
+filebeat 61184 
+snapd 41216 
+multipathd 28416 
+systemd-journal 22016 
+'''
+
+[[evidence]]
+id = "hardware-layout"
+title = "Memory layout of the machine"
+command = "numactl --hardware"
+asks = ["numactl", "numa", "numactl --hardware", "memory per cpu", "memory per node", "hardware topology", "lscpu"]
+role = "key"
+note = "All the free memory is on node 1. Node 0 has 742 MB left, and most of that is a reserve the kernel does not hand out for normal requests. For anything that must live on node 0, this machine is full."
+output = '''
+available: 2 nodes (0-1)
+node 0 cpus: 0 2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 50 52 54 56 58 60 62
+node 0 size: 128657 MB
+node 0 free: 742 MB
+node 1 cpus: 1 3 5 7 9 11 13 15 17 19 21 23 25 27 29 31 33 35 37 39 41 43 45 47 49 51 53 55 57 59 61 63
+node 1 size: 129015 MB
+node 1 free: 118204 MB
+node distances:
+node   0   1 
+  0:  10  21 
+  1:  21  10 
+'''
+
+[[evidence]]
+id = "mysqld-placement"
+title = "Where mysqld's memory is"
+command = "numastat -p $(pidof mysqld)"
+asks = ["numastat", "where is mysql's memory", "memory of mysqld per node", "numa_maps", "mysqld memory usage"]
+role = "key"
+note = "121,148 MB on node 0 and 4 MB on node 1. By default Linux moves on to the other node when one is full. A split this extreme means that something forbids it."
+output = '''
+
+Per-node process memory usage (in MBs) for PID 482117 (mysqld)
+                           Node 0          Node 1           Total
+                  --------------- --------------- ---------------
+Huge                         0.00            0.00            0.00
+Heap                      1498.37            0.00         1498.37
+Stack                        0.36            0.00            0.36
+Private                 119649.27            4.02       119653.29
+----------------  --------------- --------------- ---------------
+Total                   121148.00            4.02       121152.02
+'''
+
+[[evidence]]
+id = "service"
+title = "Service definition of MySQL"
+command = "systemctl cat mysql"
+asks = ["systemctl cat mysql", "systemd unit", "how is mysql started", "service overrides", "drop-in files", "cpu affinity", "what did the consultant change"]
+role = "key"
+note = "NUMAPolicy=bind with mask 0 means node 0 or nothing. It made sense in March: with a 72 GB buffer pool everything fitted on one node, close to the disks. With 120 GB it no longer fits, and bind forbids using the other half."
+output = '''
+# /lib/systemd/system/mysql.service
+# MySQL systemd service file
+
+[Unit]
+Description=MySQL Community Server
+After=network.target
+
+[Install]
+WantedBy=multi-user.target
+
+[Service]
+Type=notify
+User=mysql
+Group=mysql
+PIDFile=/run/mysqld/mysqld.pid
+PermissionsStartOnly=true
+ExecStartPre=/usr/share/mysql/mysql-systemd-start pre
+ExecStart=/usr/sbin/mysqld
+TimeoutSec=infinity
+Restart=on-failure
+RuntimeDirectory=mysqld
+RuntimeDirectoryMode=755
+LimitNOFILE=10000
+
+# Set environment variable MYSQLD_PARENT_PID. This is required for restart.
+Environment=MYSQLD_PARENT_PID=1
+
+# /etc/systemd/system/mysql.service.d/10-performance.conf
+[Service]
+# 2025-03-18: keep mysqld next to the NVMe and the network card. sysbench +9%
+CPUAffinity=numa
+NUMAPolicy=bind
+NUMAMask=0
+'''
+
+[[evidence]]
+id = "kernel-settings"
+title = "Kernel memory settings and limits of the service"
+command = "sysctl vm.swappiness vm.zone_reclaim_mode vm.min_free_kbytes vm.overcommit_memory; cat /sys/kernel/mm/transparent_hugepage/enabled; grep HugePages_Total /proc/meminfo; systemctl show mysql -p MemoryHigh -p MemoryMax -p MemorySwapMax; grep Mems_allowed_list /proc/$(pidof mysqld)/status"
+asks = ["swappiness", "sysctl vm", "zone_reclaim_mode", "transparent huge pages", "cgroup memory limit", "memorymax", "huge pages", "is there a memory limit", "min_free_kbytes", "cpuset"]
+role = "red_herring"
+note = "All the usual suspects are innocent: swappiness is 1, zone reclaim is off, no huge pages are reserved and the service has no memory limit. Mems_allowed shows both nodes, which is misleading. It reflects cpusets, and a bind policy doesn't appear there."
+output = '''
+vm.swappiness = 1
+vm.zone_reclaim_mode = 0
+vm.min_free_kbytes = 90112
+vm.overcommit_memory = 0
+always [madvise] never
+HugePages_Total:       0
+MemoryHigh=infinity
+MemoryMax=infinity
+MemorySwapMax=infinity
+Mems_allowed_list:	0-1
+'''
+
+[[evidence]]
+id = "innodb"
+title = "MySQL memory settings and buffer pool"
+command = "SELECT * FROM performance_schema.global_variables WHERE VARIABLE_NAME IN ('innodb_buffer_pool_size','innodb_buffer_pool_instances','innodb_flush_method','innodb_numa_interleave','max_connections') UNION SELECT * FROM performance_schema.global_status WHERE VARIABLE_NAME IN ('Innodb_buffer_pool_pages_total','Innodb_buffer_pool_pages_free');"
+asks = ["my.cnf", "buffer pool size", "innodb settings", "mysql configuration", "innodb status", "how much memory does mysql need"]
+role = "supporting"
+note = "128,849,018,880 bytes is 120 GB, and the pool is full. With its bookkeeping and the sessions mysqld needs about 127 GB (121,152 MB in memory plus 9,112 MB in swap). That is slightly more than all of node 0."
+output = '''
++--------------------------------+----------------+
+| VARIABLE_NAME                  | VARIABLE_VALUE |
++--------------------------------+----------------+
+| innodb_buffer_pool_instances   | 8              |
+| innodb_buffer_pool_size        | 128849018880   |
+| innodb_flush_method            | O_DIRECT       |
+| innodb_numa_interleave         | OFF            |
+| max_connections                | 1000           |
+| Innodb_buffer_pool_pages_free  | 8192           |
+| Innodb_buffer_pool_pages_total | 7864320        |
++--------------------------------+----------------+
+'''
+
+[[evidence]]
+id = "mysql-logs"
+title = "MySQL slow log and error log"
+command = "tail -8 /var/log/mysql/slow.log; tail -2 /var/log/mysql/error.log"
+asks = ["slow query log", "error log", "mysql logs", "which queries are slow", "explain", "did mysql restart"]
+role = "supporting"
+note = "Single-row reads by primary key, one row examined, no lock wait, 400 ms. No index helps with that: the thread was waiting for its own memory to come back from the swap file. MySQL itself has nothing to report since Tuesday's restart."
+output = '''
+# Time: 2025-06-12T10:22:41.118402Z
+# User@Host: shop[shop] @ app-7 [10.50.3.17]  Id: 918233
+# Query_time: 0.412077  Lock_time: 0.000002 Rows_sent: 1  Rows_examined: 1
+SET timestamp=1749723760;
+SELECT * FROM basket WHERE id = 55120394;
+# Time: 2025-06-12T10:22:41.120915Z
+# User@Host: shop[shop] @ app-3 [10.50.3.13]  Id: 917840
+# Query_time: 0.388410  Lock_time: 0.000001 Rows_sent: 1  Rows_examined: 1
+SET timestamp=1749723760;
+SELECT * FROM customer WHERE id = 7718205;
+
+2025-06-10T23:31:52.118830Z 0 [System] [MY-011323] [Server] X Plugin ready for connections. Bind-address: '127.0.0.1' port: 33060, socket: /var/run/mysqld/mysqlx.sock
+2025-06-10T23:31:52.204117Z 0 [System] [MY-010931] [Server] /usr/sbin/mysqld: ready for connections. Version: '8.0.42-0ubuntu0.22.04.1'  socket: '/var/run/mysqld/mysqld.sock'  port: 3306  (Ubuntu).
+'''
+
+[[evidence]]
+id = "iostat"
+title = "Disk activity during a wave"
+command = "iostat -xm 1 sda nvme0n1"
+asks = ["iostat", "disk latency", "is the disk slow", "nvme", "io"]
+role = "red_herring"
+note = "The data disk is fast and relaxed. The boot SSD is at its limit, but only with swap traffic. A faster disk for the swap file would treat the symptom."
+output = '''
+Device            r/s     w/s     rMB/s     wMB/s   r_await   w_await  aqu-sz  %util
+nvme0n1       2180.00 1904.00     34.06     41.33      0.11      0.04    0.32  22.40
+sda           3412.00  498.00     13.33     12.91      0.92      2.41    4.34  91.20
+'''
+
+[[evidence]]
+id = "swap-history"
+title = "Swap use since yesterday"
+command = "sar -S -f /var/log/sysstat/sa11 -s 14:00:00 -i 7200; sar -S -f /var/log/sysstat/sa12 -i 7200"
+asks = ["swap over time", "when did it start", "sar", "memory history", "memory graph", "is it getting worse"]
+role = "supporting"
+note = "Zero until Wednesday evening, then a steep rise that flattens out. That is the buffer pool filling up after Tuesday's restart. It took about 19 hours to outgrow node 0, which is why the change on Tuesday night seemed unrelated."
+output = '''
+Linux 5.15.0-141-generic (db-1) 	06/11/25 	_x86_64_	(64 CPU)
+
+14:00:01    kbswpfree kbswpused  %swpused  kbswpcad   %swpcad
+16:00:01     16777212         0      0.00         0      0.00
+18:00:01     16777212         0      0.00         0      0.00
+20:00:01     13672956   3104256     18.50     96256      3.10
+22:00:01     10385404   6391808     38.10    214016      3.35
+Average:     14403196   2374016     14.15     77568      3.27
+
+Linux 5.15.0-141-generic (db-1) 	06/12/25 	_x86_64_	(64 CPU)
+
+00:00:01    kbswpfree kbswpused  %swpused  kbswpcad   %swpcad
+02:00:01      7964668   8812544     52.53    301056      3.42
+04:00:01      7826428   8950784     53.35    305152      3.41
+06:00:01      7755772   9021440     53.77    309248      3.43
+08:00:01      7459836   9317376     55.54    322560      3.46
+10:00:01      7264252   9512960     56.70    331776      3.49
+Average:      7654191   9123021     54.38    313958      3.44
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes to db-1"
+command = "etckeeper vcs log --since 2025-03-01 --stat --format='%h  %ad  %an  %s' --date=iso"
+asks = ["what changed", "recent changes", "git log", "config history", "march changes", "change log"]
+role = "supporting"
+note = "Three harmless changes. The one from March and the one from Tuesday are only a problem together. Swappiness came last and is just an attempt to help."
+output = '''
+9c1e07b  2025-06-12 08:47:15 +0000  mathilde  swappiness 60 -> 1
+ sysctl.d/60-mysql.conf | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+e40b7d2  2025-06-10 23:29:40 +0000  mathilde  buffer pool 72G -> 120G, lots of memory free
+ mysql/mysql.conf.d/mysqld.cnf | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+51fa3c8  2025-03-18 15:12:03 +0000  consultant  performance tuning, see report
+ sysctl.d/60-mysql.conf                             | 4 ++++
+ systemd/system/mysql.service.d/10-performance.conf | 5 +++++
+ 2 files changed, 9 insertions(+)
+'''
+
+[[evidence]]
+id = "replica"
+title = "The same view on the replica"
+command = "ssh db-2 'free -m; numastat -p $(pidof mysqld); ls /etc/systemd/system/mysql.service.d'"
+asks = ["compare with db-2", "is the replica ok", "why does the replica not swap", "check db-2", "can we fail over"]
+role = "supporting"
+note = "Same hardware, same buffer pool, no swap. mysqld is spread over both nodes there, and it has no override for the service. db-2 would also be a safe place to fail over to."
+output = '''
+               total        used        free      shared  buff/cache   available
+Mem:          257672      135688      113046          12        8938      119204
+Swap:          16383           0       16383
+
+Per-node process memory usage (in MBs) for PID 391460 (mysqld)
+                           Node 0          Node 1           Total
+                  --------------- --------------- ---------------
+Huge                         0.00            0.00            0.00
+Heap                       688.14          731.90         1420.04
+Stack                        0.12            0.21            0.33
+Private                  62516.08        66187.55       128703.63
+----------------  --------------- --------------- ---------------
+Total                    63204.34        66919.66       130124.00
+
+ls: cannot access '/etc/systemd/system/mysql.service.d': No such file or directory
+'''
+
+[truth]
+root_cause = "A tuning change from March binds mysqld to NUMA node 0, which has only half of the server's memory. Since the buffer pool was raised to 120 GB, mysqld needs slightly more than all of node 0. The kernel is not allowed to use the 115 GB that is free on node 1, so it swaps mysqld out to make room for mysqld."
+chain = [
+  "In March a drop-in for the service set NUMAPolicy=bind and NUMAMask=0, to keep mysqld close to the disks and the network card. With a 72 GB buffer pool it fitted.",
+  "On Tuesday night the pool was raised to 120 GB, which looked safe against 256 GB. mysqld now needs about 127 GB, and node 0 has 126 GB for everything.",
+  "The pool filled up over about 19 hours. On Wednesday evening node 0 was full. A bind policy forbids falling back to node 1, so kswapd0 started to push out pages.",
+  "The pages it swaps out are part of an active buffer pool and are needed again at once. Each access waits for the boot SSD, often while holding a lock that other queries need, and so latency comes in waves.",
+]
+fixes = [
+  "Right now, without a restart: SET GLOBAL innodb_buffer_pool_size = 100 * 1024 * 1024 * 1024. The pool shrinks online and mysqld fits on node 0 again.",
+  "Properly: remove the NUMA lines from the drop-in, set innodb_numa_interleave = ON and restart MySQL in a quiet hour, or fail over to db-2 first. Then 120 GB is fine.",
+  "Watch free memory per node and swap traffic, not just the total for the machine.",
+]
+bad_fixes = [
+  { fix = "Turn swap off", why = "the 9 GB would have to go back to node 0, where there is no room. The OOM killer would shoot mysqld with 116 GB free" },
+  { fix = "Buy more memory", why = "half of the machine is already unused. The new memory would only help if it happened to land on node 0" },
+  { fix = "Lower swappiness further or drop caches", why = "swappiness is a preference between caches and process memory. Node 0 has hardly any cache left to give up" },
+]
+lesson = "Free memory is counted per machine but handed out per NUMA node. If a process is bound to one node, that node's size is its real limit, however much the rest of the server has."
+spoilers = ["numa", "node 0", "bound to", "pinned", "pinning", "one node", "memory node", "memory policy", "kswapd", "half of the memory"]

@@ -1,0 +1,338 @@
+id = "five-seconds-late"
+title = "Everything works, exactly five seconds late"
+category = "linux"
+difficulty = "medium"
+tags = ["linux", "latency", "web", "php", "payments"]
+
+hints = [
+  "Nothing is five seconds' worth of busy. Five seconds is somebody's timeout. Split one slow call into its steps and see which step takes them.",
+  "The time passes before the first packet goes to the payment provider. What does a server have to know before it can connect?",
+  "The web servers ask two internal machines in a fixed order. Ask each of them directly.",
+]
+
+[ticket]
+from = "Aylin, online shop"
+body = "Our checkout takes over ten seconds since this morning. It always works in the end, it just sits there first. Login is slow as well, but product pages are as quick as ever. CPU is bored and we haven't released anything since Monday. The payment provider says it's not them."
+
+[impact]
+summary = "Customers give up at the checkout. A newsletter to 400,000 people goes out at 10:00."
+sla_minutes = 25
+metrics = [
+  { label = "Abandoned checkouts", start = 1130, per_minute = 11 },
+  { label = "Lost sales", prefix = "$", start = 81400, per_minute = 790 },
+]
+beats = [
+  { minute = 5, from = "Jonas, marketing", text = "The newsletter goes out at ten. Do I need to stop it? I'd hate to stop it." },
+  { minute = 12, from = "Aylin, online shop", text = "One of our developers wants to double the number of web servers. Would that help?" },
+  { minute = 19, from = "Payment provider support", text = "We see your requests arriving and we answer in under 100 ms. We'd like to close this ticket." },
+]
+
+[client]
+persona = "a shop developer who knows the application well, measures things before complaining, and rarely has to deal with the servers"
+environment = "Four web servers, shop-web-1 to shop-web-4, behind a load balancer. Debian 12 VMs with nginx and PHP 8.2-FPM. MySQL and Redis run on internal hosts. Login uses an external identity provider. Checkout calls an external tax service and then an external payment provider."
+knows = [
+  "It started today at around seven in the morning. The first complaint came in at 07:05.",
+  "Checkout normally takes about 0.6 seconds and now takes a bit more than 10.6. Login went from 0.3 to 5.3 seconds. The numbers are strangely constant.",
+  "Product pages, search and the shopping cart are as fast as always.",
+  "It doesn't hit everyone. Roughly one customer in four has no problem at all, and those stay fast.",
+  "Your last release was on Monday, and Monday and Tuesday and Wednesday were fine.",
+  "The network team sent a mail yesterday about retiring some old internal machine this morning. It said that no action was needed.",
+  "Three of the web servers are years old. The fourth, shop-web-4, was added in May.",
+]
+
+[[evidence]]
+id = "call-timing"
+title = "One call to the payment provider, step by step"
+command = "curl -so /dev/null -w 'name lookup  %{time_namelookup}\\nconnect      %{time_connect}\\ntls          %{time_appconnect}\\nfirst byte   %{time_starttransfer}\\ntotal        %{time_total}\\n' https://api.payfast.example/v2/ping   # on shop-web-1"
+asks = ["curl the payment provider", "time the api call", "where is the time spent", "curl timing", "test the provider from the server", "is the external api slow"]
+role = "key"
+note = "The times are cumulative. Finding the address takes 5.006 seconds, and everything after that takes 0.1. The provider is fast. It just gets asked late."
+output = '''
+name lookup  5.006112
+connect      5.018240
+tls          5.044019
+first byte   5.108733
+total        5.108870
+'''
+
+[[evidence]]
+id = "resolv-conf"
+title = "Network settings on shop-web-1"
+command = "cat /etc/resolv.conf"
+asks = ["resolv.conf", "dns settings", "dns config", "which name servers are used", "network config"]
+role = "key"
+note = "Written by hand in 2021. The list is tried in order, for every query, from the top. If the first server doesn't answer, the system library waits 5 seconds, which is its default timeout, and only then asks the second one."
+output = '''
+# static, see wiki: web servers (2021-03)
+search shop.internal
+nameserver 10.20.0.2
+nameserver 10.20.0.3
+'''
+
+[[evidence]]
+id = "ask-each"
+title = "The same question to each internal server"
+command = "for s in 10.20.0.2 10.20.0.3 10.20.0.4; do echo \"== $s\"; dig @$s +tries=1 +time=3 +noall +answer +stats api.payfast.example; done"
+asks = ["query each dns server", "is the dns server down", "dig @10.20.0.2", "test the name servers", "check 10.20.0.2", "check 10.20.0.3"]
+role = "key"
+note = "10.20.0.2 doesn't answer at all. The other two answer within a millisecond or two."
+output = '''
+== 10.20.0.2
+;; communications error to 10.20.0.2#53: timed out
+;; no servers could be reached
+== 10.20.0.3
+api.payfast.example.	211	IN	A	198.51.100.40
+;; Query time: 1 msec
+;; SERVER: 10.20.0.3#53(10.20.0.3) (UDP)
+;; WHEN: Thu Jun 12 09:21:07 UTC 2025
+;; MSG SIZE  rcvd: 64
+
+== 10.20.0.4
+api.payfast.example.	187	IN	A	198.51.100.40
+;; Query time: 1 msec
+;; SERVER: 10.20.0.4#53(10.20.0.4) (UDP)
+;; WHEN: Thu Jun 12 09:21:07 UTC 2025
+;; MSG SIZE  rcvd: 64
+
+'''
+
+[[evidence]]
+id = "dig"
+title = "Finding the payment provider's address"
+command = "time dig api.payfast.example   # on shop-web-1"
+asks = ["dig", "nslookup", "dns lookup", "does the name resolve", "is dns slow", "host api.payfast.example"]
+role = "supporting"
+note = "The answer is right, but it comes from the second server after three failed tries at the first. dig tries three times, so it needs 15 seconds. The application tries once per server, so it needs 5."
+output = '''
+;; communications error to 10.20.0.2#53: timed out
+;; communications error to 10.20.0.2#53: timed out
+;; communications error to 10.20.0.2#53: timed out
+
+; <<>> DiG 9.18.33-1~deb12u2-Debian <<>> api.payfast.example
+;; global options: +cmd
+;; Got answer:
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 39013
+;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1
+
+;; OPT PSEUDOSECTION:
+; EDNS: version: 0, flags:; udp: 1232
+;; QUESTION SECTION:
+;api.payfast.example.		IN	A
+
+;; ANSWER SECTION:
+api.payfast.example.	252	IN	A	198.51.100.40
+
+;; Query time: 1 msec
+;; SERVER: 10.20.0.3#53(10.20.0.3) (UDP)
+;; WHEN: Thu Jun 12 09:20:26 UTC 2025
+;; MSG SIZE  rcvd: 64
+
+
+real	0m15.031s
+user	0m0.008s
+sys	0m0.004s
+'''
+
+[[evidence]]
+id = "by-server"
+title = "Response times by web server and page"
+command = "median response time in seconds from the load balancer log, 08:15 to 09:15"
+asks = ["is it all servers", "compare the web servers", "response times", "access log", "load balancer log", "which pages are slow"]
+role = "supporting"
+note = "Three servers are slow and shop-web-4 is not, which is the lucky quarter of the customers. Login makes one external call and loses 5 seconds. Checkout makes two and loses 10."
+output = '''
+server       /product  /cart  /login  /checkout
+shop-web-1       0.12   0.09    5.31      10.64
+shop-web-2       0.12   0.09    5.31      10.64
+shop-web-3       0.12   0.09    5.31      10.65
+shop-web-4       0.12   0.09    0.30       0.63
+'''
+
+[[evidence]]
+id = "app-log"
+title = "Shop application log for one order"
+command = "grep 7f3a91 /var/log/shop/app.log   # on shop-web-1"
+asks = ["application log", "php log", "errors in the log", "trace one request", "what does the checkout do"]
+role = "supporting"
+note = "No errors. Two external calls, each 5 seconds longer than it should be, for two different providers at once. That points at something they share on our side."
+output = '''
+[2025-06-12T09:18:05.861Z] checkout.INFO: start req=7f3a91 cart=3 items
+[2025-06-12T09:18:11.118Z] checkout.INFO: tax quote ok req=7f3a91 host=api.taxline.example ms=5041
+[2025-06-12T09:18:16.330Z] checkout.INFO: card charge ok req=7f3a91 host=api.payfast.example ms=5094
+[2025-06-12T09:18:16.503Z] checkout.INFO: order 884213 placed req=7f3a91 total_ms=10642
+'''
+
+[[evidence]]
+id = "packets"
+title = "Network packets during one slow call"
+command = "tcpdump -ni any -tttt port 53   # on shop-web-1"
+asks = ["tcpdump", "packet capture", "wireshark", "strace", "what happens on the network"]
+role = "supporting"
+note = "Both questions go to 10.20.0.2 and nothing comes back, not even an error. Five seconds later the same questions go to 10.20.0.3 and are answered at once. An error reply would have made it switch immediately."
+output = '''
+2025-06-12 09:24:11.207316 ens192 Out IP 10.20.8.11.45925 > 10.20.0.2.53: 23854+ A? api.payfast.example. (37)
+2025-06-12 09:24:11.207331 ens192 Out IP 10.20.8.11.45925 > 10.20.0.2.53: 22573+ AAAA? api.payfast.example. (37)
+2025-06-12 09:24:16.212508 ens192 Out IP 10.20.8.11.48424 > 10.20.0.3.53: 23854+ A? api.payfast.example. (37)
+2025-06-12 09:24:16.212521 ens192 Out IP 10.20.8.11.48424 > 10.20.0.3.53: 22573+ AAAA? api.payfast.example. (37)
+2025-06-12 09:24:16.213390 ens192 In  IP 10.20.0.3.53 > 10.20.8.11.48424: 23854 1/0/0 A 198.51.100.40 (53)
+2025-06-12 09:24:16.213644 ens192 In  IP 10.20.0.3.53 > 10.20.8.11.48424: 22573 0/1/0 (106)
+'''
+
+[[evidence]]
+id = "reachability"
+title = "Ping to the provider and to the internal servers"
+command = "for h in 198.51.100.40 10.20.0.2 10.20.0.3; do ping -n -q -c 20 -i 0.2 $h; done   # on shop-web-1"
+asks = ["ping", "packet loss", "mtr", "traceroute", "is the network ok", "is the old server still up"]
+role = "red_herring"
+note = "No packet loss anywhere. 10.20.0.2 is up and answers pings, which is easy to mistake for healthy. A ping says nothing about the service on it."
+output = '''
+PING 198.51.100.40 (198.51.100.40) 56(84) bytes of data.
+
+--- 198.51.100.40 ping statistics ---
+20 packets transmitted, 20 received, 0% packet loss, time 3823ms
+rtt min/avg/max/mdev = 11.702/11.948/12.391/0.171 ms
+PING 10.20.0.2 (10.20.0.2) 56(84) bytes of data.
+
+--- 10.20.0.2 ping statistics ---
+20 packets transmitted, 20 received, 0% packet loss, time 3869ms
+rtt min/avg/max/mdev = 0.288/0.341/0.462/0.040 ms
+PING 10.20.0.3 (10.20.0.3) 56(84) bytes of data.
+
+--- 10.20.0.3 ping statistics ---
+20 packets transmitted, 20 received, 0% packet loss, time 3871ms
+rtt min/avg/max/mdev = 0.279/0.336/0.448/0.038 ms
+'''
+
+[[evidence]]
+id = "hosts"
+title = "How shop-web-1 finds the database and the cache"
+command = "grep -v '^#' /etc/hosts; grep hosts /etc/nsswitch.conf"
+asks = ["/etc/hosts", "nsswitch", "why are product pages fast", "how does it connect to the database"]
+role = "supporting"
+note = "MySQL and Redis are in the local hosts file, which is read first. Pages that only need those two never ask a server for an address, so they stay fast."
+output = '''
+127.0.0.1	localhost
+10.20.8.11	shop-web-1.shop.internal shop-web-1
+10.20.16.5	db1.shop.internal db1
+10.20.16.9	cache1.shop.internal cache1
+
+hosts:          files dns
+'''
+
+[[evidence]]
+id = "web-4"
+title = "The same settings and the same call on shop-web-4"
+command = "cat /etc/resolv.conf; curl -so /dev/null -w 'total %{time_total}\\n' https://api.payfast.example/v2/ping   # on shop-web-4"
+asks = ["compare with shop-web-4", "why is web-4 fast", "check the fast server", "what is different on the new server"]
+role = "supporting"
+note = "The new server got its settings from the network in May. It has 10.20.0.3 and 10.20.0.4, not 10.20.0.2, and makes the same call in a tenth of a second."
+output = '''
+domain shop.internal
+search shop.internal
+nameserver 10.20.0.3
+nameserver 10.20.0.4
+total 0.103318
+'''
+
+[[evidence]]
+id = "network-change"
+title = "The network team's change this morning"
+command = "change record CHG-2291"
+asks = ["what changed", "what did the network team do", "recent changes", "firewall change", "which machine was retired", "change calendar"]
+role = "supporting"
+note = "It fits to the minute. Dropping packets silently is what makes it slow. If the firewall had rejected them, or the service had simply been stopped, the web servers would have moved on at once."
+output = '''
+CHG-2291   Retire 10.20.0.2, step 1 of 3
+Window     2025-06-12 06:45 to 07:00 UTC        Status  completed 06:52
+Action     Core firewall: drop port 53 (udp, tcp) to 10.20.0.2.
+           The machine stays up until 2025-06-19 in case we need to roll back.
+Impact     None expected. DHCP has handed out 10.20.0.3 and 10.20.0.4 since April.
+'''
+
+[[evidence]]
+id = "web-changes"
+title = "Releases and updates on the web servers"
+command = "tail -3 /var/log/shop/deploy.log; grep -E '^(Start-Date|Upgrade)' /var/log/apt/history.log | tail -2; uptime"
+asks = ["last deploy", "package updates", "was the web server changed", "release history", "uptime"]
+role = "red_herring"
+note = "The last release was three days ago and the last package update nine days ago. Neither fits a start this morning."
+output = '''
+2025-06-02 13:10:44 release 2025.22.0 ok
+2025-06-05 09:31:20 release 2025.22.1 ok
+2025-06-09 13:04:57 release 2025.23.0 ok
+
+Start-Date: 2025-06-03  06:21:08
+Upgrade: tzdata:amd64 (2024b-0+deb12u1, 2025b-0+deb12u1)
+
+ 09:22:40 up 143 days, 11:02,  1 user,  load average: 0.31, 0.29, 0.27
+'''
+
+[[evidence]]
+id = "php-status"
+title = "Load, memory and PHP workers on shop-web-1"
+command = "vmstat 1 3; curl -s http://127.0.0.1/fpm-status"
+asks = ["cpu", "memory", "php-fpm status", "are the workers busy", "is the server overloaded", "top"]
+role = "red_herring"
+note = "CPU is idle and nothing is queueing. 37 workers look busy, but they are waiting. More servers would only wait in more places."
+output = '''
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 0  0      0 9120344 214080 4410212   0    0     1    14  812 1433  4  1 95  0  0
+ 1  0      0 9119812 214080 4410216   0    0     0    36  844 1502  4  1 95  0  0
+ 0  0      0 9119560 214080 4410220   0    0     0     0  790 1398  3  1 96  0  0
+
+pool:                 www
+process manager:      static
+start time:           09/Jun/2025:13:04:58 +0000
+start since:          245862
+accepted conn:        3905117
+listen queue:         0
+max listen queue:     0
+listen queue len:     511
+idle processes:       83
+active processes:     37
+total processes:      120
+max active processes: 61
+max children reached: 0
+slow requests:        0
+'''
+
+[[evidence]]
+id = "mysql"
+title = "MySQL load and slow queries"
+command = "mysql -h db1 -e \"SHOW GLOBAL STATUS WHERE Variable_name IN ('Slow_queries', 'Threads_connected', 'Threads_running')\"; ssh db1 'grep \"^# Time\" /var/log/mysql/slow.log | tail -2'"
+asks = ["database", "slow queries", "mysql processlist", "slow query log", "is the database slow", "locks"]
+role = "red_herring"
+note = "The database has nothing to do, and the last slow query is two days old."
+output = '''
++-------------------+-------+
+| Variable_name     | Value |
++-------------------+-------+
+| Slow_queries      | 41    |
+| Threads_connected | 212   |
+| Threads_running   | 3     |
++-------------------+-------+
+# Time: 2025-06-10T02:14:09.118203Z
+# Time: 2025-06-10T02:14:31.902771Z
+'''
+
+[truth]
+root_cause = "Three of the web servers have 10.20.0.2, a retired DNS server, as the first entry in /etc/resolv.conf. Since 06:52 the firewall silently drops queries to it. Every lookup of an external name waits out the 5 second timeout before the second server is asked."
+chain = [
+  "The network team blocked port 53 to 10.20.0.2 this morning, assuming that everybody had moved to the newer DNS servers.",
+  "shop-web-1 to 3 have a hand-written resolv.conf from 2021 that still lists 10.20.0.2 first. shop-web-4 got the new servers through DHCP.",
+  "The packets are dropped without a reply, so the system library waits its default 5 seconds and then asks 10.20.0.3, which answers at once. PHP remembers nothing between requests, so this happens every time.",
+  "Login looks up one external name and loses 5 seconds. Checkout looks up two and loses 10. MySQL and Redis are in /etc/hosts, so all other pages are unaffected.",
+]
+fixes = [
+  "Change /etc/resolv.conf on shop-web-1 to 3 to 10.20.0.3 and 10.20.0.4. Running processes pick it up by themselves, so no restart is needed.",
+  "Asking the network team to lift the block until all servers have moved is just as good as a first step.",
+  "To soften the next failure, set 'options timeout:1' or run a local caching resolver, and measure lookup time separately. Before retiring a DNS server, look at who still asks it.",
+]
+bad_fixes = [
+  { fix = "Add more web servers or PHP workers", why = "nothing is short of capacity. New workers wait the same 5 seconds" },
+  { fix = "Raise timeouts in the shop or press the payment provider", why = "the time is lost before the provider hears from us, and it answers in 100 ms" },
+  { fix = "Put the provider's address into /etc/hosts", why = "it hides the problem for one name and breaks payments on the day the provider changes its address" },
+]
+lesson = "A delay that is always the same round number is a timeout, not load. Five seconds is the classic sign of a first DNS server that no longer answers."
+spoilers = ["dns", "resolv", "nameserver", "name server", "lookup", "look up", "port 53", "10.20.0.2"]

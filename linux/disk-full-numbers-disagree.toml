@@ -33,6 +33,7 @@ environment = "web-03: Ubuntu 22.04 VM, single 100 GB ext4 root disk, nginx in f
 knows = [
   "You deleted files under /var/log/nginx about 40 minutes ago with rm, including the biggest one, access.log, which was around 60 GB.",
   "The disk usage did not go down after you deleted them. It stayed at 100%.",
+  "After the cleanup uploads worked again for about half an hour. Then the same errors came back.",
   "You have not restarted anything since the cleanup.",
   "Someone turned on verbose request logging in nginx last week to debug a customer issue. You think it was never turned off.",
   "web-01 and web-02 are at around 40% disk and are fine.",
@@ -87,10 +88,10 @@ asks = ["deleted files still open", "lsof deleted", "which process is holding fi
 role = "key"
 note = "nginx still holds the removed access.log open for writing. NLINK 0 means no name points to it, but the blocks stay allocated until the last descriptor closes."
 output = '''
-COMMAND   PID     USER   FD   TYPE DEVICE    SIZE/OFF NLINK   NODE NAME
-nginx    1187     root    5w   REG  252,1 67301933056     0 524817 /var/log/nginx/access.log (deleted)
-nginx    1188 www-data    5w   REG  252,1 67301933056     0 524817 /var/log/nginx/access.log (deleted)
-nginx    1189 www-data    5w   REG  252,1 67301933056     0 524817 /var/log/nginx/access.log (deleted)
+COMMAND    PID     USER   FD   TYPE DEVICE    SIZE/OFF NLINK   NODE NAME
+nginx     1187     root    5w   REG  252,1 67301933056     0 524817 /var/log/nginx/access.log (deleted)
+nginx   884102 www-data    5w   REG  252,1 67301933056     0 524817 /var/log/nginx/access.log (deleted)
+nginx   884103 www-data    5w   REG  252,1 67301933056     0 524817 /var/log/nginx/access.log (deleted)
 '''
 
 [[evidence]]
@@ -142,6 +143,131 @@ output = '''
 [Sun Nov 24 03:12:11 2024] systemd[1]: Started Journal Service.
 [Sun Nov 24 03:12:15 2024] virtio_net virtio0 ens3: renamed from eth0
 [Sun Nov 24 03:12:19 2024] IPv6: ADDRCONF(NETDEV_CHANGE): ens3: link becomes ready
+'''
+
+[[evidence]]
+id = "app-log"
+title = "Upload service log"
+command = "journalctl -u upload -n 6 --no-pager"
+asks = ["application logs", "upload service log", "what is the exact error", "why do uploads fail", "journalctl"]
+role = "supporting"
+note = "The exact error. The service writes to a temporary file first, and that write fails. The service is a victim here, not the cause."
+output = '''
+Jun 12 09:58:31 web-03 upload[1042]: INFO  POST /upload id=u-88213 size=4.1MB client=198.51.100.23
+Jun 12 09:58:31 web-03 upload[1042]: ERROR u-88213 write /srv/upload/tmp/u-88213.part: no space left on device
+Jun 12 09:58:34 web-03 upload[1042]: INFO  POST /upload id=u-88214 size=0.8MB client=203.0.113.88
+Jun 12 09:58:34 web-03 upload[1042]: ERROR u-88214 write /srv/upload/tmp/u-88214.part: no space left on device
+Jun 12 09:58:37 web-03 upload[1042]: INFO  POST /upload id=u-88215 size=11.6MB client=198.51.100.140
+Jun 12 09:58:37 web-03 upload[1042]: ERROR u-88215 write /srv/upload/tmp/u-88215.part: no space left on device
+'''
+
+[[evidence]]
+id = "nginx-error-log"
+title = "nginx error log"
+command = "cat /var/log/nginx/error.log"
+asks = ["nginx error log", "nginx logs", "web server errors", "tail the error log", "nginx alerts"]
+role = "key"
+note = "nginx says it cannot write to access.log, 35 minutes after that file was removed and while ls shows no such file. It must be writing to something that only it can still see. nginx repeats this alert at most once a minute per worker."
+output = '''
+2025/06/12 09:56:04 [alert] 884102#884102: *9120331 write() to "/var/log/nginx/access.log" failed (28: No space left on device) while logging request, client: 198.51.100.23, server: files.example.com, request: "POST /upload HTTP/1.1", upstream: "http://127.0.0.1:8080/upload", host: "files.example.com"
+2025/06/12 09:56:09 [alert] 884103#884103: *9120347 write() to "/var/log/nginx/access.log" failed (28: No space left on device) while logging request, client: 203.0.113.88, server: files.example.com, request: "POST /upload HTTP/1.1", upstream: "http://127.0.0.1:8080/upload", host: "files.example.com"
+2025/06/12 09:57:04 [alert] 884102#884102: *9120543 write() to "/var/log/nginx/access.log" failed (28: No space left on device) while logging request, client: 198.51.100.23, server: files.example.com, request: "POST /upload HTTP/1.1", upstream: "http://127.0.0.1:8080/upload", host: "files.example.com"
+2025/06/12 09:57:09 [alert] 884103#884103: *9120559 write() to "/var/log/nginx/access.log" failed (28: No space left on device) while logging request, client: 203.0.113.88, server: files.example.com, request: "POST /upload HTTP/1.1", upstream: "http://127.0.0.1:8080/upload", host: "files.example.com"
+2025/06/12 09:58:04 [alert] 884102#884102: *9120755 write() to "/var/log/nginx/access.log" failed (28: No space left on device) while logging request, client: 198.51.100.23, server: files.example.com, request: "POST /upload HTTP/1.1", upstream: "http://127.0.0.1:8080/upload", host: "files.example.com"
+2025/06/12 09:58:09 [alert] 884103#884103: *9120771 write() to "/var/log/nginx/access.log" failed (28: No space left on device) while logging request, client: 203.0.113.88, server: files.example.com, request: "POST /upload HTTP/1.1", upstream: "http://127.0.0.1:8080/upload", host: "files.example.com"
+'''
+
+[[evidence]]
+id = "cleanup"
+title = "What was run during the cleanup"
+command = "HISTTIMEFORMAT='%T ' history 9"
+asks = ["what did you delete", "which commands did you run", "shell history", "what changed", "recent changes"]
+role = "key"
+note = "error.log was emptied with truncate, which frees the blocks at once. access.log, the big one, was removed with rm while nginx was running. The old rotated logs gave back a few hundred MB, which is why uploads worked again for half an hour."
+output = '''
+  611  09:18:07 df -h /
+  612  09:18:40 cd /var/log
+  613  09:20:12 sudo rm syslog.*.gz auth.log.*.gz kern.log.*.gz
+  614  09:20:31 cd nginx
+  615  09:20:35 ls -lhS
+  616  09:21:02 sudo truncate -s 0 error.log
+  617  09:21:19 sudo rm access.log access.log.1 access.log.*.gz
+  618  09:21:24 df -h /
+  619  09:21:58 df -h /
+'''
+
+[[evidence]]
+id = "nginx-conf"
+title = "nginx logging and upload settings"
+command = "nginx -T 2>/dev/null | grep -nE 'log_format|request_body|access_log|error_log|request_buffering|client_max'"
+asks = ["nginx config", "is verbose logging on", "log format", "access log settings", "why is the log so big"]
+role = "supporting"
+note = "The access log records whole request bodies, and API calls carry document previews. At about 14 GB a day, one log reached 63 GB since Sunday. It has to be turned off, or the disk fills again."
+output = '''
+18:    log_format verbose '$remote_addr [$time_iso8601] "$request" $status $request_time '
+19:                       '"$http_user_agent" "$request_body"';
+21:    access_log /var/log/nginx/access.log verbose;  # TEMP 2025-06-08, ticket 4471
+22:    error_log  /var/log/nginx/error.log;
+47:        client_max_body_size 50m;
+52:        proxy_request_buffering off;
+'''
+
+[[evidence]]
+id = "nginx-status"
+title = "nginx service, server uptime and load"
+command = "ps -o pid,user,lstart,cmd -C nginx; uptime; free -m"
+asks = ["is nginx running", "is it restarting", "when did nginx start", "cpu", "memory", "uptime", "load"]
+role = "supporting"
+note = "CPU and memory are fine. The nginx workers were last replaced on Sunday evening, when verbose logging was turned on, so nothing has made nginx let go of its files since the cleanup."
+output = '''
+    PID USER                      STARTED CMD
+   1187 root     Sun Nov 24 03:12:21 2024 nginx: master process /usr/sbin/nginx -g daemon on; master_process on;
+ 884102 www-data Sun Jun  8 21:14:33 2025 nginx: worker process
+ 884103 www-data Sun Jun  8 21:14:33 2025 nginx: worker process
+
+ 09:59:12 up 200 days,  6:47,  1 user,  load average: 0.42, 0.38, 0.35
+
+               total        used        free      shared  buff/cache   available
+Mem:            3911         702         318           2        2890        2931
+Swap:              0           0           0
+'''
+
+[[evidence]]
+id = "mounts"
+title = "Disks, mounts and reserved space"
+command = "lsblk; findmnt -t ext4,xfs,overlay; tune2fs -l /dev/vda1 | grep -E 'Block count|Reserved block count|Block size'"
+asks = ["mounts", "lsblk", "is something hidden under a mount", "docker images", "snapshots", "reserved blocks", "lvm"]
+role = "red_herring"
+note = "One disk, one filesystem, no containers or snapshots, so nothing is hidden under another mount. The 5% reserved for root explains why Avail is 0 at 94 GB used, but not where the 63 GB went."
+output = '''
+NAME   MAJ:MIN RM  SIZE RO TYPE MOUNTPOINTS
+vda    252:0    0  100G  0 disk
+└─vda1 252:1    0  100G  0 part /
+
+TARGET SOURCE    FSTYPE OPTIONS
+/      /dev/vda1 ext4   rw,relatime,errors=remount-ro
+
+Block count:              26214139
+Reserved block count:     1310706
+Block size:               4096
+'''
+
+[[evidence]]
+id = "web-01"
+title = "The same numbers on a healthy server"
+command = "ssh web-01 'df -h /; du -xsh /; ls -lh /var/log/nginx'"
+asks = ["compare with web-01", "are the other servers ok", "check another web server", "web-02"]
+role = "supporting"
+note = "On web-01 the two totals agree to within a gigabyte or two. It serves the same traffic with normal logging, and its access.log is small."
+output = '''
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        99G   38G   57G  41% /
+37G     /
+total 324M
+-rw-r----- 1 www-data adm 111M Jun 12 09:59 access.log
+-rw-r----- 1 www-data adm 196M Jun  8 00:00 access.log.1
+-rw-r----- 1 www-data adm  17M Jun  1 00:00 access.log.2.gz
+-rw-r----- 1 root     adm  31K Jun 12 08:44 error.log
 '''
 
 [truth]

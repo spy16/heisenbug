@@ -1,0 +1,267 @@
+id = "job-only-works-by-hand"
+title = "The job that only runs when somebody is watching"
+category = "linux"
+difficulty = "easy"
+tags = ["linux", "scheduling", "shell", "automation", "e-commerce"]
+
+hints = [
+  "Find out whether the job starts at all on its own, and what exactly gets started.",
+  "Compare the command in the system log with the command in the schedule, character by character.",
+  "One character means something to the scheduler that it doesn't mean to a shell. Everything from there on is missing.",
+]
+
+[ticket]
+from = "Lena, marketplace operations"
+body = "Our stock export to the marketplace should run every ten minutes. It hasn't run once since yesterday evening. When I paste the same command into a terminal it works every time. So right now I'm sitting here running it by hand, and we're selling things we don't have."
+
+[impact]
+summary = "The marketplace shows old stock levels, so customers buy items that are sold out."
+sla_minutes = 15
+metrics = [
+  { label = "Oversold orders", start = 64, per_minute = 0.9 },
+  { label = "Age of the stock file", suffix = " min", start = 23, per_minute = 1, limit = 60 },
+]
+beats = [
+  { minute = 4, from = "Customer service", text = "We've started calling people to cancel orders. Can we tell them it won't happen again today?" },
+  { minute = 8, from = "Marketplace partner desk", text = "If your stock file gets older than 60 minutes again today, we will have to hide your listings." },
+  { minute = 12, from = "Lena, marketplace operations", text = "I have a meeting at half past ten. Should I ask the intern to press enter every ten minutes?" },
+]
+
+[client]
+persona = "an organised operations person who is comfortable in a terminal but did not write the job"
+environment = "batch-1: Ubuntu 22.04 VM. The export is a shell script started by cron as the user feeds. It sends a CSV file with stock levels to a marketplace."
+knows = [
+  "The last run that happened on its own was yesterday at 17:40. Since then there is nothing, not even an error in the job's own log.",
+  "This morning you ran it by hand at 08:52 and 09:34. Both times it worked and the marketplace got the file.",
+  "By hand means that you copy the whole line from the schedule, without the time part, and paste it into a terminal as the user feeds.",
+  "Yesterday late in the afternoon Femi changed the job so that each file gets the date and time in its name. The marketplace had asked for that, so they can keep a history. He tried the new command in a terminal first and it was fine.",
+  "The marketplace called at half past eight this morning, because your stock file was almost 15 hours old. If it gets older than 60 minutes again today they will hide your listings.",
+  "The script itself was not touched. It already uses full paths everywhere, because of a problem somebody had years ago.",
+  "There is another job on the same schedule that fetches prices once an hour, and that one works.",
+]
+
+[[evidence]]
+id = "crontab"
+title = "The schedule for the feeds user"
+command = "crontab -l -u feeds"
+asks = ["crontab", "show the cron job", "how is it scheduled", "what does the schedule look like", "cron entry"]
+role = "key"
+note = "In a crontab an unescaped % ends the command, and the rest of the line is passed to it as standard input. So the shell only gets the part up to 'date +'. The redirect to the log file comes after the %, so it is lost as well."
+output = '''
+# m h  dom mon dow   command
+*/10 * * * * /opt/feeds/push-stock.sh --out /srv/feeds/out/stock-$(date +%Y%m%d-%H%M).csv >> /var/log/feeds/stock.log 2>&1
+15 * * * * /opt/feeds/fetch-prices.sh >> /var/log/feeds/prices.log 2>&1
+'''
+
+[[evidence]]
+id = "syslog"
+title = "What cron logged this morning"
+command = "grep CRON /var/log/syslog | grep -v root | tail -7"
+asks = ["cron log", "syslog", "did cron start the job", "does cron run it", "grep CRON", "journalctl -u cron"]
+role = "key"
+note = "cron does start the job on time, but the command it logs stops at 'date +'. The price job is complete. The line after each attempt says there was output, probably an error, and that it was thrown away."
+output = '''
+Jun 12 09:15:01 batch-1 CRON[48057]: (feeds) CMD (/opt/feeds/fetch-prices.sh >> /var/log/feeds/prices.log 2>&1)
+Jun 12 09:30:01 batch-1 CRON[48144]: (feeds) CMD (/opt/feeds/push-stock.sh --out /srv/feeds/out/stock-$(date +)
+Jun 12 09:30:01 batch-1 CRON[48143]: (CRON) info (No MTA installed, discarding output)
+Jun 12 09:40:01 batch-1 CRON[48201]: (feeds) CMD (/opt/feeds/push-stock.sh --out /srv/feeds/out/stock-$(date +)
+Jun 12 09:40:01 batch-1 CRON[48200]: (CRON) info (No MTA installed, discarding output)
+Jun 12 09:50:01 batch-1 CRON[48256]: (feeds) CMD (/opt/feeds/push-stock.sh --out /srv/feeds/out/stock-$(date +)
+Jun 12 09:50:01 batch-1 CRON[48255]: (CRON) info (No MTA installed, discarding output)
+'''
+
+[[evidence]]
+id = "logged-command"
+title = "Running the command exactly as the system log shows it"
+command = "sudo -u feeds sh -c '/opt/feeds/push-stock.sh --out /srv/feeds/out/stock-$(date +'"
+asks = ["what error does it give", "capture the output", "run what cron runs", "what is the error message", "reproduce the failure"]
+role = "key"
+note = "This is the error that was thrown away. The shell never sees the closing bracket, so it refuses the whole line and the script is not started."
+output = '''
+sh: 1: Syntax error: end of file unexpected (expecting ")")
+'''
+
+[[evidence]]
+id = "job-log"
+title = "The job's own log"
+command = "tail -6 /var/log/feeds/stock.log"
+asks = ["job log", "script log", "stock.log", "did the script fail", "error in the log"]
+role = "supporting"
+note = "Every ten minutes until 17:40 yesterday, then only the two runs by hand. No errors, because the script was never reached."
+output = '''
+2025-06-11 17:10:04 pushed stock.csv rows=18409 status=200 took=3.0s
+2025-06-11 17:20:04 pushed stock.csv rows=18411 status=200 took=3.1s
+2025-06-11 17:30:04 pushed stock.csv rows=18412 status=200 took=2.9s
+2025-06-11 17:40:04 pushed stock.csv rows=18412 status=200 took=3.1s
+2025-06-12 08:52:17 pushed stock-20250612-0852.csv rows=18390 status=200 took=3.0s
+2025-06-12 09:34:41 pushed stock-20250612-0934.csv rows=18377 status=200 took=3.2s
+'''
+
+[[evidence]]
+id = "changes"
+title = "Changes to the schedule"
+command = "grep -E 'crontab\\[|RELOAD' /var/log/syslog; diff /home/feeds/crontab.bak <(crontab -l -u feeds)"
+asks = ["what changed", "recent changes", "who edited the crontab", "previous version", "diff of the schedule", "git log"]
+role = "supporting"
+note = "The schedule was edited at 17:48, eight minutes after the last good run. The only difference is the new file name."
+output = '''
+Jun 11 17:46:12 batch-1 crontab[31877]: (feeds) BEGIN EDIT (feeds)
+Jun 11 17:48:39 batch-1 crontab[31877]: (feeds) REPLACE (feeds)
+Jun 11 17:48:39 batch-1 crontab[31877]: (feeds) END EDIT (feeds)
+Jun 11 17:49:01 batch-1 cron[702]: (feeds) RELOAD (crontabs/feeds)
+
+2c2
+< */10 * * * * /opt/feeds/push-stock.sh --out /srv/feeds/out/stock.csv >> /var/log/feeds/stock.log 2>&1
+---
+> */10 * * * * /opt/feeds/push-stock.sh --out /srv/feeds/out/stock-$(date +%Y%m%d-%H%M).csv >> /var/log/feeds/stock.log 2>&1
+'''
+
+[[evidence]]
+id = "bare-env"
+title = "The full command with cron's minimal environment"
+command = "sudo -u feeds env -i HOME=/home/feeds LOGNAME=feeds SHELL=/bin/sh PATH=/usr/bin:/bin /bin/sh -c '/opt/feeds/push-stock.sh --dry-run --out /srv/feeds/out/stock-$(date +%Y%m%d-%H%M).csv'"
+asks = ["is it the PATH", "environment variables", "cron environment", "run it with a clean environment", "does it work in sh instead of bash", "env -i"]
+role = "red_herring"
+note = "A missing PATH or variable is the usual reason why a job works by hand and not from cron. Here the full command works with the same bare environment and the same shell."
+output = '''
+2025-06-12 09:58:33 dry run: would push stock-20250612-0958.csv rows=18371
+'''
+
+[[evidence]]
+id = "cron-status"
+title = "State of the cron service"
+command = "systemctl status cron -n 0 --no-pager"
+asks = ["is cron running", "systemctl status cron", "restart cron", "is the scheduler healthy"]
+role = "red_herring"
+note = "The service is up and has not restarted in weeks. A restart would change nothing."
+output = '''
+● cron.service - Regular background program processing daemon
+     Loaded: loaded (/lib/systemd/system/cron.service; enabled; vendor preset: enabled)
+     Active: active (running) since Mon 2025-05-19 05:31:08 UTC; 3 weeks 3 days ago
+       Docs: man:cron(8)
+   Main PID: 702 (cron)
+      Tasks: 1 (limit: 4609)
+     Memory: 3.1M
+        CPU: 41.307s
+     CGroup: /system.slice/cron.service
+             └─702 /usr/sbin/cron -f -P
+'''
+
+[[evidence]]
+id = "script"
+title = "The export script"
+command = "cat /opt/feeds/push-stock.sh; ls -l /opt/feeds"
+asks = ["show the script", "what does the script do", "is the script executable", "is there a lock file", "does the script have a bug"]
+role = "red_herring"
+note = "Full paths, no lock file that could be stuck, executable, and unchanged since 2023. The script is fine."
+output = '''
+#!/bin/bash
+# Export stock levels and send them to the marketplace.
+set -euo pipefail
+exec /usr/bin/python3 /opt/feeds/push_stock.py --config /etc/feeds/marketplace.toml "$@"
+
+total 20
+-rwxr-xr-x 1 root root  164 Nov 14  2023 fetch-prices.sh
+-rw-r--r-- 1 root root 3308 Nov 14  2023 fetch_prices.py
+-rwxr-xr-x 1 root root  175 Nov 14  2023 push-stock.sh
+-rw-r--r-- 1 root root 6120 Nov 14  2023 push_stock.py
+'''
+
+[[evidence]]
+id = "out-dir"
+title = "Files in the output directory"
+command = "ls -ld /srv/feeds/out; ls -l --time-style=long-iso /srv/feeds/out"
+asks = ["output directory", "which files were written", "permissions", "can the user write there", "ls the out folder"]
+role = "supporting"
+note = "The feeds user owns the directory and can write to it. There is no file from any scheduled run after 17:40, not even an empty or oddly named one."
+output = '''
+drwxr-x--- 2 feeds feeds 4096 Jun 12 09:34 /srv/feeds/out
+total 2336
+-rw-r--r-- 1 feeds feeds 341206 2025-06-12 09:15 prices.csv
+-rw-r--r-- 1 feeds feeds 680117 2025-06-12 08:52 stock-20250612-0852.csv
+-rw-r--r-- 1 feeds feeds 679634 2025-06-12 09:34 stock-20250612-0934.csv
+-rw-r--r-- 1 feeds feeds 680931 2025-06-11 17:40 stock.csv
+'''
+
+[[evidence]]
+id = "mail"
+title = "Mail for the feeds user"
+command = "ls -la /var/mail; command -v sendmail || echo 'sendmail: not found'"
+asks = ["cron mail", "check the mailbox", "where does cron send errors", "MAILTO", "is there a mail server"]
+role = "supporting"
+note = "cron mails whatever a job prints. This machine has no mail program, so the error message was dropped each time and nobody ever saw it."
+output = '''
+total 8
+drwxrwsr-x  2 root mail 4096 May 19 05:22 .
+drwxr-xr-x 13 root root 4096 May 19 05:27 ..
+sendmail: not found
+'''
+
+[[evidence]]
+id = "resources"
+title = "Disk, memory and load"
+command = "df -h / /srv; free -m; uptime"
+asks = ["disk space", "memory", "cpu", "is the server overloaded", "df", "uptime"]
+role = "red_herring"
+note = "Plenty of everything. The machine is close to idle."
+output = '''
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        39G   11G   28G  29% /
+/dev/vdb1        98G   17G   77G  18% /srv
+               total        used        free      shared  buff/cache   available
+Mem:            3911         388        1904           1        1618        3269
+Swap:              0           0           0
+ 09:57:46 up 24 days,  4:26,  1 user,  load average: 0.02, 0.05, 0.01
+'''
+
+[[evidence]]
+id = "clock"
+title = "Clock and time zone"
+command = "timedatectl"
+asks = ["time zone", "is the clock right", "daylight saving", "ntp", "timedatectl"]
+role = "red_herring"
+note = "The clock is correct and in UTC. A job that runs every ten minutes would not care about the time zone anyway."
+output = '''
+               Local time: Thu 2025-06-12 09:57:52 UTC
+           Universal time: Thu 2025-06-12 09:57:52 UTC
+                 RTC time: Thu 2025-06-12 09:57:52
+                Time zone: Etc/UTC (UTC, +0000)
+System clock synchronized: yes
+              NTP service: active
+          RTC in local TZ: no
+'''
+
+[[evidence]]
+id = "marketplace"
+title = "What the marketplace received"
+command = "curl -s https://partner.marketplace.example/v1/feeds/stock/history?limit=4 | jq -r '.[] | [.received_at, .file, .status] | @tsv'"
+asks = ["marketplace api", "did they receive the file", "is the marketplace rejecting it", "partner side", "network connection"]
+role = "red_herring"
+note = "The marketplace accepts every file it is sent, including those with the new names. It simply got nothing between 17:40 and 08:52."
+output = '''
+2025-06-12T09:34:41Z	stock-20250612-0934.csv	accepted
+2025-06-12T08:52:17Z	stock-20250612-0852.csv	accepted
+2025-06-11T17:40:04Z	stock.csv	accepted
+2025-06-11T17:30:04Z	stock.csv	accepted
+'''
+
+[truth]
+root_cause = "The new command in the crontab contains % characters from the date format. cron treats the first unescaped % as the end of the command, so the shell gets a line that stops at 'date +', reports a syntax error and never starts the script."
+chain = [
+  "The job was changed to put $(date +%Y%m%d-%H%M) in the file name, and the edited crontab was loaded at 17:49.",
+  "In a crontab an unescaped % means end of command, and whatever follows is fed to the command as standard input. A terminal has no such rule, so the test by hand passed.",
+  "The shell got an unfinished $( and refused the line. The redirect to stock.log came after the %, so it was cut off too and the log stayed silent.",
+  "cron tried to mail the error message, found no mail program and discarded it.",
+]
+fixes = [
+  "Escape each percent sign in the crontab as \\%, so the line reads $(date +\\%Y\\%m\\%d-\\%H\\%M).",
+  "Better, build the file name inside the script and keep the crontab line trivial.",
+  "Make failures visible: alert when the newest file is too old, and send cron's output somewhere somebody reads.",
+]
+bad_fixes = [
+  { fix = "Set PATH or source a profile in the crontab", why = "the environment is not the problem. The full command works with cron's bare environment" },
+  { fix = "Restart cron or reboot", why = "cron is healthy and will cut the line at the same place again" },
+  { fix = "Keep running it by hand until somebody has time", why = "one missed hour and the marketplace hides every listing" },
+]
+lesson = "A crontab line is not a shell line: an unescaped % ends the command. Put anything more than a plain command into a script, and make sure the errors of scheduled jobs reach a person."
+spoilers = ["percent", "escap", "%", "syntax error", "truncated", "cut off", "special character"]
