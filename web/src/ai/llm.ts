@@ -16,12 +16,13 @@ export interface Model {
   effort: boolean;
 }
 
-export const PROVIDERS: Record<Provider, { name: string; host: string; base: string; keys: string; hint: string }> = {
-  anthropic: { name: "Anthropic", host: "api.anthropic.com", base: "https://api.anthropic.com", keys: "https://platform.claude.com/settings/keys", hint: "sk-ant-…" },
-  openai: { name: "OpenAI", host: "api.openai.com", base: "https://api.openai.com/v1", keys: "https://platform.openai.com/api-keys", hint: "sk-…" },
-  google: { name: "Gemini", host: "generativelanguage.googleapis.com", base: "https://generativelanguage.googleapis.com/v1beta/openai", keys: "https://aistudio.google.com/apikey", hint: "AI…" },
-  openrouter: { name: "OpenRouter", host: "openrouter.ai", base: "https://openrouter.ai/api/v1", keys: "https://openrouter.ai/settings/keys", hint: "sk-or-…" },
-  local: { name: "Local", host: "your own computer", base: "http://localhost:11434/v1", keys: "", hint: "" },
+/** `prefer` picks the starting model: the newest one that matches. */
+export const PROVIDERS: Record<Provider, { name: string; host: string; base: string; keys: string; hint: string; prefer: RegExp }> = {
+  anthropic: { name: "Anthropic", host: "api.anthropic.com", base: "https://api.anthropic.com", keys: "https://platform.claude.com/settings/keys", hint: "sk-ant-…", prefer: /^claude-opus-5-6$/ },
+  openai: { name: "OpenAI", host: "api.openai.com", base: "https://api.openai.com/v1", keys: "https://platform.openai.com/api-keys", hint: "sk-…", prefer: /^gpt-[\d.]+(-sol)?$/ },
+  google: { name: "Gemini", host: "generativelanguage.googleapis.com", base: "https://generativelanguage.googleapis.com/v1beta/openai", keys: "https://aistudio.google.com/apikey", hint: "AI…", prefer: /^gemini-[\d.]+-(neon|pro)$/ },
+  openrouter: { name: "OpenRouter", host: "openrouter.ai", base: "https://openrouter.ai/api/v1", keys: "https://openrouter.ai/settings/keys", hint: "sk-or-…", prefer: /^anthropic\/claude-opus-[\d.]+$/ },
+  local: { name: "Local", host: "your own computer", base: "http://localhost:11434/v1", keys: "", hint: "", prefer: /^/ },
 };
 
 const MAX_TOKENS = 8000;
@@ -106,7 +107,7 @@ function explain(name: string, status: number | undefined, message: string): str
   return `${name}: ${message}`;
 }
 
-const NOT_CHAT = /embed|whisper|tts|dall-e|image|audio|realtime|moderation|transcri|sora|imagen|veo|rerank|aqa|davinci|babbage/i;
+const NOT_CHAT = /embed|whisper|tts|dall-e|image|audio|realtime|moderation|transcri|sora|imagen|veo|rerank|aqa|davinci|babbage|banana|cyber/i;
 
 /** Checks the key and says which models it can use. */
 export async function listModels(s: Settings): Promise<Model[]> {

@@ -4,8 +4,6 @@ import { ready } from "../store";
 import type { Provider, Settings } from "../types";
 import { Sheet } from "./bits";
 
-const DEFAULT_MODEL = "claude-opus-5-6";
-
 export function SettingsSheet({ settings, onSave, onClose }: { settings: Settings; onSave: (s: Settings) => void; onClose: () => void }) {
   const [s, setS] = useState(settings);
   const [models, setModels] = useState<Model[]>([]);
@@ -14,12 +12,13 @@ export function SettingsSheet({ settings, onSave, onClose }: { settings: Setting
   const set = (part: Partial<Settings>) => {
     const next = { ...s, ...part };
     setS(next);
-    if (ready(next) || !next.key) onSave(next);
+    // Until a new provider is checked, the one in use stays as it is.
+    onSave(ready(next) ? next : { ...settings, ...part });
   };
   const choose = (provider: Provider) => {
     setModels([]);
     setState({});
-    setS({ ...s, provider, key: "", model: "", effort: false });
+    setS(provider === settings.provider ? settings : { ...s, provider, key: "", model: "", effort: false });
   };
 
   const check = async (e: Event) => {
@@ -28,7 +27,7 @@ export function SettingsSheet({ settings, onSave, onClose }: { settings: Setting
     try {
       const found = await listModels(s);
       if (!found.length) throw new Error(`${p.name} has no chat models for this key.`);
-      const model = found.find((m) => m.id === s.model) ?? found.find((m) => m.id === DEFAULT_MODEL) ?? found[0];
+      const model = found.find((m) => m.id === s.model) ?? found.find((m) => p.prefer.test(m.id)) ?? found[0];
       setModels(found);
       setState({});
       set({ model: model.id, effort: model.effort });
