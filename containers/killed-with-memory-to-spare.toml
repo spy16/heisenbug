@@ -54,8 +54,10 @@ output = '''
       Started:      Thu, 12 Jun 2025 03:51:10 +0000
       Finished:     Thu, 12 Jun 2025 09:02:41 +0000
     Restart Count:  31
-    Limits:         memory: 4Gi
-    Requests:       memory: 2Gi
+    Limits:
+      memory:  4Gi
+    Requests:
+      memory:  2Gi
 '''
 
 [[evidence]]
@@ -114,15 +116,15 @@ asks = ["list temp files", "ls /work", "what is in the work directory", "leftove
 role = "key"
 note = "Files from hours ago are still there. The renderer leaves its scratch files behind when a report fails, so usage only goes up."
 output = '''
-total 2200858
-drwxrwxrwx 2 root root   31240 Jun 12 13:48 .
+total 2201312
+drwxrwxrwx 2 root root   31220 Jun 12 13:48 .
 drwxr-xr-x 1 root root    4096 Jun 12 09:02 ..
 -rw-r--r-- 1 app  app  1442816 Jun 12 09:07 r-88120-p1.ppm
 -rw-r--r-- 1 app  app  1442816 Jun 12 09:07 r-88120-p2.ppm
 -rw-r--r-- 1 app  app  1442816 Jun 12 09:07 r-88120-p3.ppm
 -rw-r--r-- 1 app  app  1442816 Jun 12 09:11 r-88131-p1.ppm
 -rw-r--r-- 1 app  app  1442816 Jun 12 09:11 r-88131-p2.ppm
-1562
+1559
 '''
 
 [[evidence]]
@@ -168,6 +170,112 @@ output = '''
 13:35:02 WARN  render failed report=91301 reason="timeout" exit=124, skipping
 13:41:55 WARN  render failed report=91358 reason="missing glyph" exit=2, skipping
 13:48:13 WARN  render failed report=91410 reason="missing glyph" exit=2, skipping
+'''
+
+[[evidence]]
+id = "processes"
+title = "Process tree in the container"
+command = "kubectl exec report-renderer-0 -- ps -eo pid,ppid,user,etime,args --forest"
+asks = ["process tree", "ps", "pstree", "is the rendering tool a child process", "are there leftover processes", "zombie processes"]
+role = "red_herring"
+note = "The rendering tool is a child of Java, so its memory counts towards the same limit. It runs for a few seconds for each report and none are left hanging."
+output = '''
+    PID    PPID USER         ELAPSED COMMAND
+      1       0 app         04:47:02 java -Xmx1536m -XX:NativeMemoryTracking=summary -jar /app/report-renderer.jar
+  19870       1 app            00:03  \_ pdfrender --in /tmp/91422.xml --out /work/r-91422 --format ppm
+  19874       1 app            00:01  \_ pdfrender --in /tmp/91423.xml --out /work/r-91423 --format ppm
+  19890       0 app            00:00 ps -eo pid,ppid,user,etime,args --forest
+'''
+
+[[evidence]]
+id = "process-memory"
+title = "Memory of each process"
+command = "kubectl exec report-renderer-0 -- ps -eo pid,rss,vsz,comm --sort=-rss"
+asks = ["htop", "top", "ps aux", "memory per process", "which process uses the memory", "rss", "how much memory does the renderer use"]
+role = "supporting"
+note = "RSS is in KB. Java has 1.6 GB and the rendering tool about 30 MB each time it runs. Together that is 1.6 GB, and the container is charged for 3.8 GB. No process owns the missing 2.1 GB."
+output = '''
+    PID   RSS    VSZ COMMAND
+      1 1648332 7391204 java
+  19901 31208 188420 pdfrender
+  19905 26744 187992 pdfrender
+  19910  3412   8104 ps
+'''
+
+[[evidence]]
+id = "kernel-log"
+title = "Kernel log of the last kill"
+command = "ssh worker-7 \"dmesg -T | grep 'Jun 12 09:02:4' | egrep 'invoked|usage|\\] (anon|file|kernel|shmem) |\\[ *(pid|[0-9]+) *\\]|Killed' | head -12\""
+asks = ["dmesg", "kernel log", "oom killer log", "which process was killed", "what did the last kill look like", "journalctl -k"]
+role = "key"
+note = "The limit was hit exactly: 4194304 kB. The three processes held 1.7 GB between them. The other large item is shmem with 2.5 GB, which belongs to no process. Java was killed because it was the biggest, not because it was to blame."
+output = '''
+[Thu Jun 12 09:02:41 2025] java invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=969
+[Thu Jun 12 09:02:41 2025] memory: usage 4194304kB, limit 4194304kB, failcnt 1205
+[Thu Jun 12 09:02:41 2025] swap: usage 0kB, limit 0kB, failcnt 0
+[Thu Jun 12 09:02:41 2025] anon 1741422592
+[Thu Jun 12 09:02:41 2025] file 2510557184
+[Thu Jun 12 09:02:41 2025] kernel 42205184
+[Thu Jun 12 09:02:41 2025] shmem 2506162176
+[Thu Jun 12 09:02:41 2025] [  pid  ]   uid  tgid total_vm      rss rss_anon rss_file rss_shmem pgtables_bytes swapents oom_score_adj name
+[Thu Jun 12 09:02:41 2025] [ 218411]  1000 218411  1847801   420063   414038     6025         0  4186112        0           969 java
+[Thu Jun 12 09:02:41 2025] [ 301877]  1000 301877    47105     8253     5903     2350         0   180224        0           969 pdfrender
+[Thu Jun 12 09:02:41 2025] [ 301893]  1000 301893    46998     7561     5211     2350         0   176128        0           969 pdfrender
+[Thu Jun 12 09:02:41 2025] Memory cgroup out of memory: Killed process 218411 (java) total-vm:7391204kB, anon-rss:1656152kB, file-rss:24100kB, shmem-rss:0kB, UID:1000 pgtables:4088kB oom_score_adj:969
+'''
+
+[[evidence]]
+id = "memory-graph"
+title = "Memory of the container since early morning"
+command = "Grafana: report-renderer memory in MiB (table view): container_memory_working_set_bytes, container_memory_rss"
+asks = ["memory over time", "memory graph", "does it grow", "grafana", "is it a leak or a spike"]
+role = "supporting"
+note = "The process memory settles after the first hour and stays flat. The total climbs by about 450 MiB an hour until it reaches 4096. A steady climb, not a spike, and it starts from the bottom again after each restart."
+output = '''
+time     total   processes
+04:00     1120        1020
+05:00     2130        1590
+06:00     2610        1610
+07:00     3025        1605
+08:00     3550        1620
+09:00     4066        1655
+10:00     2020        1580
+11:00     2532        1612
+12:00     2928        1598
+13:00     3410        1620
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes to the renderer"
+command = "git log --date=short --format='%ad  %an  %s' -5 -- deploy/report-renderer/"
+asks = ["what changed", "recent changes", "git log", "rollout history", "last deploy", "when did it start"]
+role = "supporting"
+note = "Two changes that are harmless on their own. The faster volume of 22 May made leftovers expensive, and the new fonts of 5 June made failed renders common. The pod dates from 5 June and has been killed 31 times since."
+output = '''
+2025-06-05  Hugo   release 3.8.1: new brand fonts in all statements
+2025-05-22  Hugo   put /work on a faster volume, rendering 4.1 s -> 2.0 s
+2025-05-06  Priya  release 3.8.0
+2025-04-14  Priya  raise -Xmx from 1024m to 1536m
+2025-03-27  Priya  release 3.7.4
+'''
+
+[[evidence]]
+id = "render-code"
+title = "Code that runs one report"
+command = "git show v3.8.1:src/main/java/reports/RenderJob.java | sed -n '41,48p'"
+asks = ["source code", "render code", "cleanup code", "does it delete the temp files", "what happens when a render fails"]
+role = "supporting"
+note = "deletePages is only reached when everything went well. A failed render returns early and leaves its pages in /work for good."
+output = '''
+        RenderResult result = pdfrender.run(reportId, workDir);
+        if (result.exit() != 0) {
+            log.warn("render failed report={} reason=\"{}\" exit={}, skipping",
+                    reportId, result.reason(), result.exit());
+            return;
+        }
+        assemblePdf(reportId, workDir);
+        deletePages(reportId, workDir);
 '''
 
 [truth]

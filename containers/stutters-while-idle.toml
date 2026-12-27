@@ -1,0 +1,285 @@
+id = "stutters-while-idle"
+title = "Our least busy service keeps stuttering"
+category = "containers"
+difficulty = "hard"
+tags = ["kubernetes", "containers", "linux", "cpu", "latency", "golang"]
+hints = [
+  "Averages hide this. Look at what happens inside a tenth of a second, not inside a minute.",
+  "Requests that stall at different times all finish in the same millisecond. Something holds the whole process and then lets it go.",
+  "The kernel counts how often it stops a container. Read those counters, then ask how many cores the program thinks it has.",
+]
+
+[ticket]
+from = "Farah, risk engineering"
+body = "Our scoring service has to answer the payment gateway within 80 ms. The median is 4 ms and it hardly uses any CPU, but about one request in 200 takes 80 ms or more and the gateway gives up. It started last week. Our code hasn't changed in a month and I can't find anything slow in it."
+
+[impact]
+summary = "When a score comes too late, the payment goes to manual review. The reviewers can't keep up."
+sla_minutes = 35
+metrics = [
+  { label = "Payments waiting for manual review", start = 8420, per_minute = 190 },
+  { label = "Value held back", prefix = "$", start = 547300, per_minute = 12350 },
+]
+beats = [
+  { minute = 7, from = "Farah, risk engineering", text = "I profiled it again. The slowest function takes under two milliseconds. This makes no sense." },
+  { minute = 16, from = "Head of payments", text = "Can we just give it 200 ms instead of 80? Then nothing times out." },
+  { minute = 26, from = "Platform team", text = "We can double the pods for you, but it's by far the least busy service we run. Are you sure it needs that?" },
+]
+
+[client]
+persona = "a precise engineer who has measured everything inside the application and is starting to doubt the measurements"
+environment = "Kubernetes 1.32 on 96-core nodes with kernel 6.1 and cgroup v2. risk-score is a Go service with 6 pods, each handling about 120 requests a second. It keeps its rules and features in memory and looks up one key in Redis."
+knows = [
+  "It began on Monday last week, 12 May. Before that the slowest requests took about 10 ms.",
+  "The last risk-score release was on 22 April.",
+  "On 12 May the platform team gave every service a standard size, as part of a cost review. risk-score got 2 CPUs, about six times what it uses. You were asked beforehand and agreed.",
+  "The CPU graph is flat, at about a third of one core per pod.",
+  "All six pods show it equally, on different nodes.",
+  "The slow requests are ordinary ones. If you send the same request again, it takes 4 ms.",
+  "It does not depend much on the time of day.",
+]
+
+[[evidence]]
+id = "latency"
+title = "Response times before and after 12 May"
+command = "Grafana: risk-score latency by week (table view, ms)"
+asks = ["latency", "p99", "latency percentiles", "response time graph", "when did it start"]
+role = "supporting"
+note = "The median hasn't moved. Only the last few percent did, and they stop just under 100 ms. A slow dependency or a busy CPU would push up everything a bit. This looks like a few requests waiting for a clock."
+output = '''
+Week              p50    p90    p95    p99   p99.9   over 80 ms
+28 Apr -  4 May   3.9    5.5    6.1    7.4     9.2        0.00%
+ 5 May - 11 May   3.9    5.5    6.1    7.4     9.3        0.00%
+12 May - 18 May   3.9    5.9    6.9   63.7    94.9        0.50%
+'''
+
+[[evidence]]
+id = "gateway-log"
+title = "What the payment gateway sees"
+command = "kubectl logs -n payments deploy/gateway --since=1m | grep risk-score | head -4"
+asks = ["gateway logs", "client logs", "exact error", "timeouts", "error message"]
+role = "supporting"
+note = "Several timeouts in the same instant, then nothing for seconds. They come in clusters and not evenly spread."
+output = '''
+10:41:06.443 WARN  risk-score: context deadline exceeded after 80ms, payment sent to manual review
+10:41:06.446 WARN  risk-score: context deadline exceeded after 80ms, payment sent to manual review
+10:41:18.455 WARN  risk-score: context deadline exceeded after 80ms, payment sent to manual review
+10:41:26.449 WARN  risk-score: context deadline exceeded after 80ms, payment sent to manual review
+'''
+
+[[evidence]]
+id = "slow-log"
+title = "Slow requests on one pod"
+command = "kubectl logs -n risk risk-score-6b9f8c7d54-kx7qv | grep 'slow request' | tail -14"
+asks = ["application logs", "slow requests", "slow log", "risk-score logs", "do slow requests have something in common"]
+role = "key"
+note = "Requests that arrived at different times all finish together, at .362 or .462. The whole process stood still and then continued. The gap is exactly 100 ms, and four seconds later it happens again on the same beat."
+output = '''
+10:41:02.362 WARN  slow request took=71ms id=5e0c91
+10:41:02.362 WARN  slow request took=64ms id=5e0c97
+10:41:02.362 WARN  slow request took=53ms id=5e0ca0
+10:41:02.462 WARN  slow request took=97ms id=5e0cb4
+10:41:02.462 WARN  slow request took=88ms id=5e0cb9
+10:41:02.462 WARN  slow request took=79ms id=5e0cbd
+10:41:02.463 WARN  slow request took=71ms id=5e0cc4
+10:41:02.463 WARN  slow request took=56ms id=5e0cc8
+10:41:06.362 WARN  slow request took=52ms id=5e0e8a
+10:41:06.462 WARN  slow request took=99ms id=5e0e9b
+10:41:06.462 WARN  slow request took=96ms id=5e0e9d
+10:41:06.462 WARN  slow request took=77ms id=5e0ea6
+10:41:06.462 WARN  slow request took=68ms id=5e0eaa
+10:41:06.463 WARN  slow request took=54ms id=5e0eb1
+'''
+
+[[evidence]]
+id = "trace"
+title = "Trace of one slow request"
+command = "Tempo: trace 5e0cb4 (spans of risk-score)"
+asks = ["trace", "tracing", "where is the time spent", "spans", "profile a slow request"]
+role = "supporting"
+note = "95 of the 97 ms are inside a step that only computes and calls nothing. It normally takes 1.6 ms. The code didn't get slower. It wasn't running."
+output = '''
+risk-score  POST /score                    96.9 ms
+  decode request                            0.3 ms
+  redis GET customer features               0.6 ms
+  evaluate rules (cpu only)                95.4 ms   [median 1.6 ms]
+  encode response                           0.2 ms
+'''
+
+[[evidence]]
+id = "top"
+title = "CPU, memory and restarts of the pods"
+command = "kubectl get pods -n risk -l app=risk-score; kubectl top pods -n risk -l app=risk-score"
+asks = ["cpu usage", "memory usage", "kubectl top", "restarts", "is it OOM", "pod status"]
+role = "red_herring"
+note = "No restarts, steady memory, and a third of a core out of two. This is an average over many seconds, so it can't show what happens within 100 ms."
+output = '''
+NAME                          READY   STATUS    RESTARTS   AGE
+risk-score-6b9f8c7d54-4nwzd   1/1     Running   0          8d
+risk-score-6b9f8c7d54-9xgcr   1/1     Running   0          8d
+risk-score-6b9f8c7d54-dt5bm   1/1     Running   0          8d
+risk-score-6b9f8c7d54-kx7qv   1/1     Running   0          8d
+risk-score-6b9f8c7d54-mq2hs   1/1     Running   0          8d
+risk-score-6b9f8c7d54-v6plj   1/1     Running   0          8d
+NAME                          CPU(cores)   MEMORY(bytes)
+risk-score-6b9f8c7d54-4nwzd   327m         688Mi
+risk-score-6b9f8c7d54-9xgcr   334m         702Mi
+risk-score-6b9f8c7d54-dt5bm   329m         695Mi
+risk-score-6b9f8c7d54-kx7qv   331m         691Mi
+risk-score-6b9f8c7d54-mq2hs   326m         699Mi
+risk-score-6b9f8c7d54-v6plj   333m         704Mi
+'''
+
+[[evidence]]
+id = "cpu-graph"
+title = "CPU graph of one pod"
+command = "Grafana: rate(container_cpu_usage_seconds_total{pod=\"risk-score-6b9f8c7d54-kx7qv\", container=\"risk-score\"}[1m]), last 10 minutes"
+asks = ["cpu graph", "cpu over time", "are there cpu spikes", "cpu peaks", "prometheus cpu"]
+role = "red_herring"
+note = "The highest minute is 17 percent of two cores. That looks like proof that CPU isn't the problem, but each point averages 600 periods of 100 ms."
+output = '''
+10:32  0.327
+10:33  0.334
+10:34  0.329
+10:35  0.331
+10:36  0.341
+10:37  0.326
+10:38  0.330
+10:39  0.330
+10:40  0.335
+10:41  0.328
+'''
+
+[[evidence]]
+id = "cpu-stat"
+title = "Kernel CPU accounting of the container, twice in a minute"
+command = "kubectl exec -n risk risk-score-6b9f8c7d54-kx7qv -- sh -c 'for i in 1 2; do date +%T; egrep \"^(usage|nr_per|nr_thr|thr)\" /sys/fs/cgroup/cpu.stat; [ $i = 1 ] && sleep 60; done'"
+asks = ["cpu.stat", "throttling", "cpu throttling", "cgroup cpu", "nr_throttled", "container_cpu_cfs_throttled"]
+role = "key"
+note = "In 60 seconds the container used 19.8 s of CPU, a third of a core, and was still stopped in 29 of 600 periods. That is 4.8 percent. throttled_usec grew by 131 s in one minute because it adds up every core on which the container was held."
+output = '''
+10:38:00
+usage_usec 215402118340
+nr_periods 6871402
+nr_throttled 316084
+throttled_usec 1422391744210
+10:39:00
+usage_usec 215421930781
+nr_periods 6872002
+nr_throttled 316113
+throttled_usec 1422522948328
+'''
+
+[[evidence]]
+id = "limits"
+title = "CPU settings of the container"
+command = "kubectl get pod -n risk risk-score-6b9f8c7d54-kx7qv -o json | jq -c '.spec.containers[0].resources'; kubectl exec -n risk risk-score-6b9f8c7d54-kx7qv -- cat /sys/fs/cgroup/cpu.max"
+asks = ["cpu limit", "resources", "requests and limits", "cpu.max", "pod spec"]
+role = "supporting"
+note = "A limit of 2 CPUs doesn't mean two cores. It means 200 ms of CPU time in every 100 ms, on any number of cores. Once that is spent, everything in the container stops until the next period."
+output = '''
+{"limits":{"cpu":"2","memory":"1Gi"},"requests":{"cpu":"500m","memory":"1Gi"}}
+200000 100000
+'''
+
+[[evidence]]
+id = "runtime"
+title = "Go runtime metrics"
+command = "kubectl exec -n risk risk-score-6b9f8c7d54-kx7qv -- wget -qO- localhost:9090/metrics | egrep '^go_(info|sched_gomaxprocs|threads|goroutines|gc_duration)'"
+asks = ["go metrics", "GOMAXPROCS", "goroutines", "how many threads", "go version", "runtime settings"]
+role = "key"
+note = "Go 1.23 counts the cores of the node and prepares to run on 96 of them. It knows nothing about the limit of 2. With 96 threads busy, 200 ms of CPU time is gone within a few milliseconds."
+output = '''
+go_gc_duration_seconds{quantile="0"} 0.000214
+go_gc_duration_seconds{quantile="0.25"} 0.000388
+go_gc_duration_seconds{quantile="0.5"} 0.000461
+go_gc_duration_seconds{quantile="0.75"} 0.000557
+go_gc_duration_seconds{quantile="1"} 0.000987
+go_gc_duration_seconds_sum 75.114
+go_gc_duration_seconds_count 162094
+go_goroutines 61
+go_info{version="go1.23.8"} 1
+go_sched_gomaxprocs_threads 96
+go_threads 113
+'''
+
+[[evidence]]
+id = "gc-trace"
+title = "Go runtime trace"
+command = "kubectl logs -n risk risk-score-6b9f8c7d54-kx7qv | grep '^gc ' | tail -4"
+asks = ["garbage collection", "gc pauses", "gctrace", "is it the gc", "heap size"]
+role = "supporting"
+note = "The pauses, the first and third numbers, are far below a millisecond, so the usual suspicion against GC looks wrong. But marking 311 MB on 96 threads should take about 5 ms and takes 110 to 190. The collector is what uses up the CPU time, every four seconds, and it is stopped along with everything else."
+output = '''
+gc 162091 @695088.412s 0%: 0.16+139+0.31 ms clock, 15+11/3310/7120+29 ms cpu, 605->614->311 MB, 626 MB goal, 3 MB stacks, 1 MB globals, 96 P
+gc 162092 @695092.425s 0%: 0.18+112+0.28 ms clock, 17+8.2/2660/5903+26 ms cpu, 604->612->310 MB, 626 MB goal, 3 MB stacks, 1 MB globals, 96 P
+gc 162093 @695096.391s 0%: 0.15+186+0.35 ms clock, 14+14/4425/9380+33 ms cpu, 604->616->311 MB, 624 MB goal, 3 MB stacks, 1 MB globals, 96 P
+gc 162094 @695100.408s 0%: 0.17+157+0.30 ms clock, 16+12/3740/8011+28 ms cpu, 605->615->311 MB, 626 MB goal, 3 MB stacks, 1 MB globals, 96 P
+'''
+
+[[evidence]]
+id = "node"
+title = "Load on the node"
+command = "kubectl top node ip-10-20-4-117; ssh ip-10-20-4-117 'mpstat 1 1 | tail -1; uptime'"
+asks = ["node cpu", "noisy neighbour", "is the node overloaded", "cpu steal", "load average"]
+role = "red_herring"
+note = "The node is two thirds idle, with no steal and a load well below its 96 cores. Another workload isn't taking the CPU away. The container is being held back on a mostly idle machine."
+output = '''
+NAME             CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+ip-10-20-4-117   29874m       31%      148211Mi        40%
+Average:     all   28.11    0.00    2.64    0.02    0.00    0.31    0.00    0.00    0.00   68.92
+ 10:41:52 up 57 days, 20:14,  1 user,  load average: 28.07, 27.61, 27.94
+'''
+
+[[evidence]]
+id = "redis"
+title = "Redis and network from the same node"
+command = "ssh ip-10-20-4-117 'timeout 16 redis-cli -h 10.20.6.30 --latency-history -i 5 | cat; nstat -n; sleep 10; nstat TcpOutSegs TcpRetransSegs'"
+asks = ["redis latency", "is a dependency slow", "network latency", "packet loss", "retransmits"]
+role = "red_herring"
+note = "Redis answers in under a millisecond and the network loses next to nothing. The slow requests aren't waiting for anything outside the pod."
+output = '''
+min: 0, max: 1, avg: 0.31 (489 samples) -- 5.01 seconds range
+min: 0, max: 1, avg: 0.29 (490 samples) -- 5.00 seconds range
+min: 0, max: 1, avg: 0.30 (488 samples) -- 5.01 seconds range
+#kernel
+TcpOutSegs                      184211             0.0
+TcpRetransSegs                  2                  0.0
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes to the deployment"
+command = "git log --date=short --format='%ad  %an  %s' -4 -- apps/risk-score/"
+asks = ["what changed", "git log", "recent changes", "rollout history", "cost review change"]
+role = "supporting"
+note = "The problem began on the day the service got a CPU limit for the first time. Before that, the same bursts ran across the idle cores and were over in milliseconds."
+output = '''
+2025-05-12  Pavel  cost review: standard size M for risk-score (add cpu limit 2, request 500m unchanged)
+2025-04-22  Farah  risk-score: release 7.2.0
+2025-03-31  Farah  risk-score: release 7.1.2
+2025-03-04  Pavel  risk-score: move to 96-core node pool
+'''
+
+[truth]
+root_cause = "On 12 May risk-score got a CPU limit of 2, which the kernel enforces as 200 ms of CPU time in every 100 ms. Go 1.23 ignores the limit and runs on all 96 cores of the node. Every four seconds the garbage collector spreads out over those cores, uses up the 200 ms within a few milliseconds, and the kernel stops the whole container for the rest of the period. Requests that arrive in that gap wait up to 95 ms."
+chain = [
+  "The cost review gave the container a CPU limit for the first time: 200 ms of CPU time in each 100 ms period.",
+  "The Go runtime sees 96 cores and sets GOMAXPROCS to 96. About every four seconds its garbage collector marks the heap on all idle threads at once.",
+  "One collection needs about 480 ms of CPU time. It spends a period's 200 ms almost at once, so the kernel stops every thread of the container until the next period, usually two periods in a row.",
+  "Requests that arrive while it is stopped all finish when the next period starts. That affects a few percent of them, and one in 200 misses the gateway's 80 ms.",
+  "Averaged over a minute this is a third of a core, so no CPU graph shows it.",
+]
+fixes = [
+  "Tell Go about the limit: set GOMAXPROCS=2, use the automaxprocs library, or build with Go 1.25 or later, which reads the container's limit by itself.",
+  "Or remove the CPU limit and keep the request. The node has idle cores, and the request still guarantees the service its share.",
+  "Raising the limit to about 8 also stops the stalls, since one collection then fits into a single period. It costs nothing if the request stays the same.",
+  "Alert on nr_throttled divided by nr_periods for every service with a tight latency target.",
+]
+bad_fixes = [
+  { fix = "Raise the gateway timeout to 200 ms", why = "every checkout may then wait longer, and the service still stops dead every four seconds" },
+  { fix = "Double the number of pods", why = "each pod stalls less often but just as long. It costs twice as much and only halves the timeouts" },
+  { fix = "Raise the CPU request", why = "the request decides who gets CPU when the node is busy. It isn't, and the limit is what stops the container" },
+]
+lesson = "A CPU limit is a budget for every 100 ms, not a number of cores. A program with many threads can spend it in a few milliseconds and then stand still while its average looks idle."
+spoilers = ["throttl", "quota", "cfs", "gomaxprocs", "garbage", "cpu limit", "threads", "cgroup limit"]

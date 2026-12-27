@@ -36,6 +36,7 @@ knows = [
   "You doubled the memory limit from 1 GB to 2 GB yesterday, and the restarts carried on just the same.",
   "The restarts come in waves at busy times. At night there are none.",
   "The finance export runs through the same service whenever somebody clicks a button. Finance uses it a lot in the daytime.",
+  "The export page fetches one month at a time, so asking for a whole year starts twelve exports at once.",
   "Postgres looks fine to the database team. They said it is not even warm.",
 ]
 
@@ -48,14 +49,14 @@ role = "supporting"
 note = "Restarts are spread evenly over all pods, so this is not about one bad node."
 output = '''
 NAME                        READY   STATUS    RESTARTS       AGE
-checkout-6c9f7d5b8b-2xk4p   1/1     Running   7 (4m ago)     22h
+checkout-6c9f7d5b8b-2xk4p   1/1     Running   7 (4m9s ago)   22h
 checkout-6c9f7d5b8b-5fzq9   0/1     Running   6 (38s ago)    22h
 checkout-6c9f7d5b8b-8hv2l   1/1     Running   6 (11m ago)    22h
 checkout-6c9f7d5b8b-c7m6t   0/1     Running   7 (52s ago)    22h
 checkout-6c9f7d5b8b-j9wqn   1/1     Running   5 (12m ago)    22h
 checkout-6c9f7d5b8b-mm4rd   0/1     Running   6 (41s ago)    22h
 checkout-6c9f7d5b8b-rt8xs   1/1     Running   5 (13m ago)    22h
-checkout-6c9f7d5b8b-zp3bk   1/1     Running   5 (4m ago)     22h
+checkout-6c9f7d5b8b-zp5bk   1/1     Running   5 (4m31s ago)  22h
 '''
 
 [[evidence]]
@@ -72,9 +73,13 @@ output = '''
       Reason:       Error
       Exit Code:    143
     Restart Count:  6
-    Limits:         memory: 2Gi
-    Liveness:       http-get http://:8080/health delay=30s timeout=2s period=10s #success=1 #failure=3
-    Readiness:      http-get http://:8080/health delay=5s timeout=2s period=5s #success=1 #failure=2
+    Limits:
+      memory:  2Gi
+    Requests:
+      cpu:        500m
+      memory:     1Gi
+    Liveness:     http-get http://:8080/health delay=30s timeout=2s period=10s #success=1 #failure=3
+    Readiness:    http-get http://:8080/health delay=5s timeout=2s period=5s #success=1 #failure=2
 Events:
   Type     Reason     Age                From     Message
   Warning  Unhealthy  61s (x19 over 3h)  kubelet  Liveness probe failed: Get "http://10.4.2.17:8080/health": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
@@ -134,7 +139,7 @@ output = '''
 id = "memory"
 title = "Pod memory and CPU"
 command = "kubectl top pods -l app=checkout"
-asks = ["memory usage", "is it OOM", "cpu usage", "kubectl top", "cpu throttling"]
+asks = ["memory usage", "is it OOM", "cpu usage", "kubectl top"]
 role = "red_herring"
 note = "Memory sits far below the limit, which is why doubling it changed nothing. CPU is low too, because the threads are waiting."
 output = '''
@@ -144,6 +149,9 @@ checkout-6c9f7d5b8b-5fzq9   95m          512Mi
 checkout-6c9f7d5b8b-8hv2l   240m         781Mi
 checkout-6c9f7d5b8b-c7m6t   88m          498Mi
 checkout-6c9f7d5b8b-j9wqn   231m         790Mi
+checkout-6c9f7d5b8b-mm4rd   91m          504Mi
+checkout-6c9f7d5b8b-rt8xs   226m         769Mi
+checkout-6c9f7d5b8b-zp5bk   219m         752Mi
 '''
 
 [[evidence]]
@@ -160,6 +168,137 @@ Conditions:
   DiskPressure     False   KubeletHasNoDiskPressure
   PIDPressure      False   KubeletHasSufficientPID
   Ready            True    KubeletReady
+'''
+
+[[evidence]]
+id = "customer-errors"
+title = "What customers get back"
+command = "kubectl logs -n ingress-nginx deploy/ingress-nginx-controller --since=2m | grep shop-checkout | awk '$9 >= 500 {print substr($4,14), $9, $(NF-7) \"s\", $(NF-4), $7}' | tail -5"
+asks = ["ingress logs", "error codes", "what do customers see", "nginx logs", "http errors", "load balancer logs"]
+role = "supporting"
+note = "Two kinds of failure. A 500 after 30 seconds is a request that never got a database connection. A 502 is a request that was still waiting when its pod was killed."
+output = '''
+14:20:55 502 11.602s 10.4.1.33:8080 /checkout
+14:21:01 500 30.007s 10.4.2.17:8080 /checkout
+14:21:03 502 24.318s 10.4.2.17:8080 /checkout
+14:21:03 502 17.940s 10.4.2.17:8080 /checkout
+14:21:03 502 2.204s 10.4.2.17:8080 /checkout/status
+'''
+
+[[evidence]]
+id = "ready-history"
+title = "Ready pods and restarts over the past quarter of an hour"
+command = "Grafana: checkout overview, ready pods and total restarts (table view, 1 minute)"
+asks = ["readiness over time", "ready pods", "endpoints", "when do the restarts happen", "graph of restarts", "how fast does it spread"]
+role = "supporting"
+note = "Pods stop being ready before any of them restarts, and some come back by themselves without a restart. They aren't broken. They stop answering for a while when it gets busy. Three of the eight went down together at 14:21."
+output = '''
+time    ready   restarts
+14:06       8         39
+14:07       6         39
+14:08       5         39
+14:09       5         40
+14:10       5         41
+14:11       6         42
+14:12       7         42
+14:13       8         42
+14:14       8         42
+14:15       8         42
+14:16       6         42
+14:17       4         42
+14:18       5         44
+14:19       7         44
+14:20       8         44
+14:21       4         45
+14:22       5         47
+'''
+
+[[evidence]]
+id = "resources"
+title = "CPU and memory requests and limits"
+command = "kubectl get deploy checkout -o json | jq '.spec.template.spec.containers[0].resources'; kubectl exec checkout-6c9f7d5b8b-2xk4p -- grep thrott /sys/fs/cgroup/cpu.stat"
+asks = ["cpu requests", "cpu limits", "resource requests and limits", "cpu throttling", "is it throttled"]
+role = "red_herring"
+note = "There is no CPU limit, so the kernel never holds the container back, and the pods use less than half of the CPU they reserve. A slow answer from the app doesn't come from here."
+output = '''
+{
+  "limits": {
+    "memory": "2Gi"
+  },
+  "requests": {
+    "cpu": "500m",
+    "memory": "1Gi"
+  }
+}
+nr_throttled 0
+throttled_usec 0
+'''
+
+[[evidence]]
+id = "datasource"
+title = "Database settings of the checkout service"
+command = "kubectl get configmap checkout-config -o yaml | grep -A7 'datasource:'"
+asks = ["connection pool settings", "pool size", "hikari config", "database config", "application.yml", "how many connections per pod"]
+role = "supporting"
+note = "Each pod has 10 connections for everything it does: checkouts, exports and the health check. A caller waits up to 30 seconds for a free one, while Kubernetes gives the health check 2 seconds in total."
+output = '''
+      datasource:
+        url: jdbc:postgresql://pg-primary:5432/shop?ApplicationName=checkout
+        username: checkout
+        hikari:
+          maximum-pool-size: 10
+          connection-timeout: 30000
+'''
+
+[[evidence]]
+id = "db-volume"
+title = "Query volume and load on the database"
+command = "uptime; nproc; psql shop -f top-queries.sql   # on pg-primary: pg_stat_statements for the role checkout, by total time"
+asks = ["query volume", "queries per second", "pg_stat_statements", "database cpu", "slowest queries", "is postgres overloaded"]
+role = "supporting"
+note = "Load 5.8 on 32 cores, so the database team is right. The exports are few but take 81 seconds on average. SELECT 1, the health check's query, takes 0.02 ms here, so the seconds it takes in the app are spent before it reaches the database."
+output = '''
+ 14:21:50 up 97 days,  3:12,  2 users,  load average: 5.84, 5.31, 3.97
+32
+                      query                       |  calls  | mean_ms  |  max_ms
+--------------------------------------------------+---------+----------+-----------
+ SELECT o.*, l.* FROM orders o JOIN order_lines l |    1140 | 81402.17 | 174118.40
+ INSERT INTO orders (customer_id, total, currency | 4812330 |     4.10 |    212.66
+ SELECT p.sku, p.price FROM prices p WHERE p.sku  | 9107512 |     0.41 |     38.02
+ SELECT $1                                        |   70914 |     0.02 |      3.10
+(4 rows)
+'''
+
+[[evidence]]
+id = "release"
+title = "Deploy history and contents of release 4.12"
+command = "helm history checkout --max 3; git log --oneline v4.11..v4.12"
+asks = ["what changed", "helm history", "recent deploys", "release notes", "git log", "what was in 4.12"]
+role = "supporting"
+note = "4.12 went out a week ago, which is when the restarts began. Two of its changes matter together: long exports, and a health check that needs the database. Yesterday's release only raised the memory limit."
+output = '''
+REVISION	UPDATED                 	STATUS    	CHART          	APP VERSION	DESCRIPTION
+40      	Thu May 29 10:12:41 2025	superseded	checkout-1.18.0	4.11       	Upgrade complete
+41      	Thu Jun  5 09:30:17 2025	superseded	checkout-1.18.0	4.12       	Upgrade complete
+42      	Wed Jun 11 16:04:55 2025	deployed  	checkout-1.18.1	4.12       	Upgrade complete
+e1f0a52 release 4.12
+9b7c1d4 finance: export orders as CSV
+51d0c3e health: verify the database too
+c28e9ab checkout: fix typo in confirmation mail
+'''
+
+[[evidence]]
+id = "gc"
+title = "Java garbage collection on a busy pod"
+command = "kubectl exec checkout-6c9f7d5b8b-2xk4p -- tail -4 /tmp/gc.log"
+asks = ["gc pauses", "gc logs", "jvm", "heap usage", "is java frozen"]
+role = "red_herring"
+note = "A long pause would also keep a Java process from answering, so it was worth ruling out. The pauses here are about 14 milliseconds."
+output = '''
+[2025-06-12T14:20:58.402+0000][info][gc] GC(15) Pause Young (Normal) (G1 Evacuation Pause) 394M->229M(512M) 13.874ms
+[2025-06-12T14:21:12.957+0000][info][gc] GC(16) Pause Young (Normal) (G1 Evacuation Pause) 396M->231M(512M) 14.206ms
+[2025-06-12T14:21:26.120+0000][info][gc] GC(17) Pause Young (Normal) (G1 Evacuation Pause) 398M->236M(512M) 14.951ms
+[2025-06-12T14:21:40.733+0000][info][gc] GC(18) Pause Young (Normal) (G1 Evacuation Pause) 402M->240M(512M) 14.418ms
 '''
 
 [truth]

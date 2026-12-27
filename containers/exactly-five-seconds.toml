@@ -1,0 +1,286 @@
+id = "exactly-five-seconds"
+title = "Some requests take exactly five seconds longer, never four, never six"
+category = "containers"
+difficulty = "expert"
+tags = ["kubernetes", "containers", "network", "linux", "latency"]
+hints = [
+  "Nothing takes five seconds here. Something waits five seconds and then tries again. Split one slow call into its steps.",
+  "Two questions leave the pod together, eight microseconds apart. Count how many of them arrive.",
+  "Both leave from the same port, to an address that stands for several servers. Look at what the kernel has to write down before it can forward each of them.",
+]
+
+[ticket]
+from = "Lucas, orders team"
+body = "A few percent of our checkouts hang for five seconds and then finish as if nothing had happened. It's always five, never four and never six. The services we call swear that they answered in milliseconds, and their logs prove it. It has been like this since we moved into the Kubernetes cluster, and this week it got worse."
+
+[impact]
+summary = "About one checkout in 27 stalls for five seconds. A quarter of those shoppers give up."
+sla_minutes = 40
+metrics = [
+  { label = "Checkouts that stalled today", start = 13400, per_minute = 67 },
+  { label = "Shoppers who gave up", start = 3350, per_minute = 17 },
+]
+beats = [
+  { minute = 8, from = "Lucas, orders team", text = "The card partner sent me their logs. Every one of my slow calls took them 40 ms. They're getting annoyed." },
+  { minute = 18, from = "Platform team", text = "We have room to scale up a few more shared services. It can't hurt, right?" },
+  { minute = 29, from = "Head of web", text = "We're running a campaign on Saturday. Do we move orders back to the old servers? I need to know today." },
+]
+
+[client]
+persona = "a patient PHP developer who has compared logs with every other team and is new to Kubernetes"
+environment = "Kubernetes 1.29 on 24 of your own servers with Ubuntu 20.04. order-api is a PHP service with 12 pods on a Debian image. For every order it makes one call to inventory, inside the cluster, and one to a card partner at api.cardpartner.example, outside. Every call opens a new connection."
+knows = [
+  "You moved from your old servers into the cluster on Monday 17 February. On the old servers this never happened.",
+  "The delay is five seconds, give or take a few milliseconds. It is never ten.",
+  "Calls to the card partner are hit about four times as often as calls to inventory.",
+  "On Monday this week the platform team scaled up several shared services in the cluster, as a precaution for the campaign. Since then it is worse, not better.",
+  "There is no pattern by pod, by node or by time of day. It simply follows the number of orders.",
+  "Other teams have mentioned something similar. The cart team complains about two and a half seconds, though, so you assumed that it's a different problem.",
+  "order-api takes about 1800 orders a minute.",
+]
+
+[[evidence]]
+id = "app-log"
+title = "Slow calls in the log of one order-api pod"
+command = "kubectl logs -n shop order-api-5c8d9f7b66-t4wzn --since=2m | grep 'slow call' | tail -6"
+asks = ["application logs", "order-api logs", "slow requests", "which calls are slow", "show the errors"]
+role = "supporting"
+note = "Two very different targets with the same extra 5.0 seconds, and every call succeeds. The delay belongs to something they share, not to either of them."
+output = '''
+11:17:54.482 WARN  slow call upstream=api.cardpartner.example status=200 total=5.071s
+11:18:07.907 WARN  slow call upstream=api.cardpartner.example status=200 total=5.068s
+11:18:26.215 WARN  slow call upstream=api.cardpartner.example status=200 total=5.074s
+11:18:47.126 WARN  slow call upstream=inventory status=200 total=5.020s
+11:18:51.660 WARN  slow call upstream=api.cardpartner.example status=200 total=5.069s
+11:19:02.034 WARN  slow call upstream=api.cardpartner.example status=200 total=5.072s
+'''
+
+[[evidence]]
+id = "breakdown"
+title = "One slow call, step by step"
+command = "kubectl exec -n shop deploy/order-api -- sh -c 'for i in $(seq 1000); do curl -s -o /dev/null -w \"name=%{time_namelookup} connect=%{time_connect} first_byte=%{time_starttransfer} total=%{time_total}\\n\" http://inventory/v1/stock/4711; done' | sort -r | head -10"
+asks = ["curl timing", "where is the time spent", "time to connect", "break down a slow request", "test it by hand"]
+role = "key"
+note = "All of the delay is in the name lookup, before the first packet to inventory. 8 of 1000 lookups needed 5 seconds and the others about a millisecond."
+output = '''
+name=5.005973 connect=5.006411 first_byte=5.017730 total=5.017802
+name=5.005871 connect=5.006302 first_byte=5.018114 total=5.018190
+name=5.005866 connect=5.006287 first_byte=5.017206 total=5.017281
+name=5.005840 connect=5.006259 first_byte=5.016983 total=5.017060
+name=5.005802 connect=5.006240 first_byte=5.018805 total=5.018877
+name=5.005779 connect=5.006193 first_byte=5.017561 total=5.017634
+name=5.005731 connect=5.006160 first_byte=5.017098 total=5.017170
+name=5.005690 connect=5.006102 first_byte=5.019342 total=5.019415
+name=0.002114 connect=0.002530 first_byte=0.013871 total=0.013944
+name=0.001987 connect=0.002401 first_byte=0.013302 total=0.013377
+'''
+
+[[evidence]]
+id = "capture"
+title = "Packets of one slow call"
+command = "nsenter -t $(pgrep -o php-fpm) -n tcpdump -i eth0 -w /tmp/lookups.pcap udp port 53; tcpdump -nn -r /tmp/lookups.pcap port 41822"
+asks = ["tcpdump", "packet capture", "dns packets", "wireshark", "what is sent on the wire"]
+role = "key"
+note = "The pod asks for the IPv4 and the IPv6 address at once, from the same port, 8 microseconds apart. Only one answer comes back. After 5 seconds the C library asks again, this time one after the other, and gets both answers."
+output = '''
+11:18:42.106213 IP 10.244.9.23.41822 > 10.96.0.10.53: 51213+ A? inventory.shop.svc.cluster.local. (50)
+11:18:42.106221 IP 10.244.9.23.41822 > 10.96.0.10.53: 9944+ AAAA? inventory.shop.svc.cluster.local. (50)
+11:18:42.106702 IP 10.96.0.10.53 > 10.244.9.23.41822: 51213*- 1/0/0 A 10.104.61.7 (98)
+11:18:47.111380 IP 10.244.9.23.41822 > 10.96.0.10.53: 51213+ A? inventory.shop.svc.cluster.local. (50)
+11:18:47.111874 IP 10.96.0.10.53 > 10.244.9.23.41822: 51213*- 1/0/0 A 10.104.61.7 (98)
+11:18:47.111921 IP 10.244.9.23.41822 > 10.96.0.10.53: 9944+ AAAA? inventory.shop.svc.cluster.local. (50)
+11:18:47.112290 IP 10.96.0.10.53 > 10.244.9.23.41822: 9944*- 0/1/0 (143)
+'''
+
+[[evidence]]
+id = "server-log"
+title = "The same moment as seen from the other end"
+command = "kubectl logs -n kube-system -l k8s-app=kube-dns --tail=-1 --since=5m --prefix --timestamps | grep '10.244.9.23:41822'"
+asks = ["coredns logs", "dns server logs", "did the dns server get the query", "query log"]
+role = "key"
+note = "All six name servers are searched here. The first AAAA query never reached any of them. It left the pod and disappeared before arriving, so the servers aren't slow and didn't drop it."
+output = '''
+[pod/coredns-76f75df574-6xk2r/coredns] 2025-03-13T11:18:42.106538114Z [INFO] 10.244.9.23:41822 - 51213 "A IN inventory.shop.svc.cluster.local. udp 50 false 512" NOERROR qr,aa,rd 98 0.000141s
+[pod/coredns-76f75df574-6xk2r/coredns] 2025-03-13T11:18:47.111690872Z [INFO] 10.244.9.23:41822 - 51213 "A IN inventory.shop.svc.cluster.local. udp 50 false 512" NOERROR qr,aa,rd 98 0.000133s
+[pod/coredns-76f75df574-6xk2r/coredns] 2025-03-13T11:18:47.112121340Z [INFO] 10.244.9.23:41822 - 9944 "AAAA IN inventory.shop.svc.cluster.local. udp 50 false 512" NOERROR qr,aa,rd 143 0.000118s
+'''
+
+[[evidence]]
+id = "kernel-counters"
+title = "Kernel packet counters on a node"
+command = "ssh worker-9 'uptime -s; conntrack -S'"
+asks = ["conntrack -S", "conntrack statistics", "insert_failed", "dropped packets", "where is the packet lost", "kernel drops"]
+role = "key"
+note = "insert_failed means that two packets tried to register the same connection at the same moment. In five of six cases they had been sent to different name servers, so their entries contradicted each other and the kernel dropped the second packet. 12330 of 14796 is that five sixths."
+output = '''
+2025-03-11 03:02:17
+cpu=0   	found=212 invalid=1841 ignore=0 insert=0 insert_failed=1853 drop=1544 early_drop=0 error=0 search_restart=40211
+cpu=1   	found=198 invalid=1790 ignore=0 insert=0 insert_failed=1822 drop=1518 early_drop=0 error=0 search_restart=39874
+cpu=2   	found=205 invalid=1812 ignore=0 insert=0 insert_failed=1871 drop=1559 early_drop=0 error=0 search_restart=40102
+cpu=3   	found=187 invalid=1766 ignore=0 insert=0 insert_failed=1840 drop=1533 early_drop=0 error=0 search_restart=39640
+cpu=4   	found=220 invalid=1903 ignore=0 insert=0 insert_failed=1866 drop=1555 early_drop=0 error=0 search_restart=40388
+cpu=5   	found=201 invalid=1787 ignore=0 insert=0 insert_failed=1829 drop=1524 early_drop=0 error=0 search_restart=39911
+cpu=6   	found=193 invalid=1822 ignore=0 insert=0 insert_failed=1858 drop=1549 early_drop=0 error=0 search_restart=40057
+cpu=7   	found=209 invalid=1798 ignore=0 insert=0 insert_failed=1857 drop=1548 early_drop=0 error=0 search_restart=39768
+'''
+
+[[evidence]]
+id = "nat-rules"
+title = "Service rules on a node"
+command = "ssh worker-9 iptables-save -t nat | grep -- '-A KUBE-SVC-TCOU7JCQXEZGVUNU'"
+asks = ["iptables", "kube-proxy rules", "how is the service ip translated", "how is traffic spread over the name servers", "nat rules"]
+role = "supporting"
+note = "10.96.0.10 isn't a server. The node rewrites it to one of six pods, chosen at random for each new flow. Until the first packet is on record, the second one counts as a new flow too and draws its own server."
+output = '''
+-A KUBE-SVC-TCOU7JCQXEZGVUNU ! -s 10.244.0.0/16 -d 10.96.0.10/32 -p udp -m comment --comment "kube-system/kube-dns:dns cluster IP" -m udp --dport 53 -j KUBE-MARK-MASQ
+-A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.1.12:53" -m statistic --mode random --probability 0.16666666651 -j KUBE-SEP-3QKFN7D2WJ5XHBTA
+-A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.4.31:53" -m statistic --mode random --probability 0.20000000019 -j KUBE-SEP-ZL6V4RMEYC2TPOGU
+-A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.12.8:53" -m statistic --mode random --probability 0.25000000000 -j KUBE-SEP-H5XWQ3NBJA7KSDF6
+-A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.15.44:53" -m statistic --mode random --probability 0.33333333349 -j KUBE-SEP-P2YGUTM6OVLE4RZC
+-A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.18.5:53" -m statistic --mode random --probability 0.50000000000 -j KUBE-SEP-7BIDKXN5FQWHJ3SA
+-A KUBE-SVC-TCOU7JCQXEZGVUNU -m comment --comment "kube-system/kube-dns:dns -> 10.244.22.19:53" -j KUBE-SEP-CMT4ZE6RYPV2UGLO
+'''
+
+[[evidence]]
+id = "lookup-config"
+title = "Network settings in the pod"
+command = "kubectl exec -n shop deploy/order-api -- cat /etc/resolv.conf"
+asks = ["resolv.conf", "ndots", "dns settings in the pod", "search domains", "dnsConfig"]
+role = "supporting"
+note = "With ndots:5, api.cardpartner.example is first tried with each of the three search domains. That makes four pairs of queries where inventory needs one, and four times the risk. No option here stops the two queries of a pair from going out together."
+output = '''
+search shop.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5
+'''
+
+[[evidence]]
+id = "other-services"
+title = "Delays in other services of the cluster"
+command = "Grafana: outgoing calls with an unexplained delay, last 24 hours (table view)"
+asks = ["other teams", "do other services have it", "cart service", "compare services", "which images are affected", "alpine or debian"]
+role = "key"
+note = "The delay follows the C library. glibc in Debian waits 5 s before it asks again, and musl in Alpine 2.5 s. Go's own lookup code sends the two queries from two different ports and never has the problem."
+output = '''
+Service       Base image             Typical extra delay   Share of name lookups
+order-api     debian 12 (php-fpm)    5.0 s                 0.75%
+invoices      debian 12 (php-cli)    5.0 s                 0.74%
+cart          alpine 3.20 (node)     2.5 s                 0.76%
+stock-sync    scratch (static go)    none                  0.00%
+'''
+
+[[evidence]]
+id = "trend"
+title = "Share of slow calls since January"
+command = "Grafana: order-api, calls slower than 5 s by upstream (table view)"
+asks = ["when did it start", "graph of slow calls", "how often does it happen", "did it get worse", "error rate over time"]
+role = "supporting"
+note = "Both rates went up by the same factor, about 1.67, on 10 March. With two name servers, two packets pick different ones half of the time. With six it is five times out of six, and 5/6 divided by 1/2 is 1.67."
+output = '''
+Period              inventory   api.cardpartner.example
+ 1 Jan - 16 Feb         0.00%                     0.00%
+17 Feb -  9 Mar         0.45%                     1.79%
+10 Mar - 13 Mar         0.75%                     2.97%
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes to the cluster"
+command = "git log --since=2025-02-01 --date=short --format='%ad  %an  %s' -- clusters/prod/"
+asks = ["what changed", "recent changes", "platform changes", "what was scaled up on monday", "git log"]
+role = "supporting"
+note = "Scaling the name servers from 2 to 6 made it worse. That is odd for a load problem and is exactly what you'd expect if the trouble is that there is more than one."
+output = '''
+2025-03-11  Aylin  nodes: monthly security updates, rolling reboot
+2025-03-10  Aylin  campaign: ingress 3 -> 6, coredns 2 -> 6, registry cache 1 -> 2 replicas
+2025-02-24  Aylin  monitoring: longer retention
+2025-02-17  Lucas  shop: move order-api into the cluster
+'''
+
+[[evidence]]
+id = "name-server-load"
+title = "Health and load of the shared cluster service"
+command = "kubectl get pods -n kube-system -l k8s-app=kube-dns; kubectl top pods -n kube-system -l k8s-app=kube-dns"
+asks = ["coredns pods", "is dns overloaded", "coredns cpu", "coredns restarts", "dns health"]
+role = "red_herring"
+note = "Six healthy pods with nothing to do. More of them can't help, because the lost queries never get this far."
+output = '''
+NAME                       READY   STATUS    RESTARTS   AGE
+coredns-76f75df574-6xk2r   1/1     Running   0          2d8h
+coredns-76f75df574-9wmtq   1/1     Running   0          2d8h
+coredns-76f75df574-dl4vz   1/1     Running   0          2d8h
+coredns-76f75df574-j8pnc   1/1     Running   0          2d7h
+coredns-76f75df574-rb5hx   1/1     Running   0          2d7h
+coredns-76f75df574-xz7gs   1/1     Running   0          2d7h
+NAME                       CPU(cores)   MEMORY(bytes)
+coredns-76f75df574-6xk2r   21m          31Mi
+coredns-76f75df574-9wmtq   19m          30Mi
+coredns-76f75df574-dl4vz   22m          31Mi
+coredns-76f75df574-j8pnc   20m          29Mi
+coredns-76f75df574-rb5hx   21m          30Mi
+coredns-76f75df574-xz7gs   18m          30Mi
+'''
+
+[[evidence]]
+id = "table-and-loss"
+title = "Connection table size and packet loss on a node"
+command = "ssh worker-9 'sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max; dmesg | grep -c \"table full\"; ping -q -c 1000 -i 0.01 10.244.4.31 | tail -2'"
+asks = ["conntrack table full", "nf_conntrack_max", "packet loss", "ping", "is the network ok"]
+role = "red_herring"
+note = "The table is 7 percent full and has never overflowed, and the network between the nodes loses nothing. These are the usual reasons for missing packets, and neither applies."
+output = '''
+net.netfilter.nf_conntrack_count = 18422
+net.netfilter.nf_conntrack_max = 262144
+0
+1000 packets transmitted, 1000 received, 0% packet loss, time 10117ms
+rtt min/avg/max/mdev = 0.118/0.164/0.391/0.027 ms
+'''
+
+[[evidence]]
+id = "inventory-log"
+title = "The slow call in the inventory log"
+command = "kubectl logs -n shop -l app=inventory --tail=-1 --since=5m | grep '11:18:47.1'"
+asks = ["inventory logs", "is inventory slow", "server side logs", "does the target see the request late"]
+role = "red_herring"
+note = "The request arrived at 11:18:47, five seconds after order-api started the call, and took 11 ms. The time is lost before inventory hears of it."
+output = '''
+11:18:47.124 INFO  GET /v1/stock/80312 status=200 client=10.244.9.23 duration=11ms
+'''
+
+[[evidence]]
+id = "nodes"
+title = "Nodes and versions"
+command = "kubectl get nodes -o wide | head -5"
+asks = ["kubectl get nodes", "kernel version", "node os", "kubernetes version", "node health"]
+role = "supporting"
+note = "Kernel 5.4 drops the second packet in this situation. Since 5.7 the kernel accepts both, so newer nodes don't have the problem."
+output = '''
+NAME        STATUS   ROLES    AGE    VERSION    INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION      CONTAINER-RUNTIME
+worker-1    Ready    <none>   203d   v1.29.14   10.30.0.11    <none>        Ubuntu 20.04.6 LTS   5.4.0-208-generic   containerd://1.7.25
+worker-10   Ready    <none>   203d   v1.29.14   10.30.0.20    <none>        Ubuntu 20.04.6 LTS   5.4.0-208-generic   containerd://1.7.25
+worker-11   Ready    <none>   203d   v1.29.14   10.30.0.21    <none>        Ubuntu 20.04.6 LTS   5.4.0-208-generic   containerd://1.7.25
+worker-12   Ready    <none>   203d   v1.29.14   10.30.0.22    <none>        Ubuntu 20.04.6 LTS   5.4.0-208-generic   containerd://1.7.25
+'''
+
+[truth]
+root_cause = "For every name lookup, glibc sends the A and the AAAA query at the same moment from the same port. Both go to the Service address of CoreDNS, and the node picks a CoreDNS pod for each. If neither packet is recorded in conntrack yet and they get different pods, the two entries clash and the 5.4 kernel drops the second packet. glibc waits 5 seconds for the missing answer before it asks again."
+chain = [
+  "order-api opens a new connection for every call, so every call starts with a name lookup.",
+  "glibc sends the A and AAAA queries microseconds apart over one UDP socket. For conntrack they belong to the same connection.",
+  "kube-proxy's rules choose one of six CoreDNS pods at random for each packet that has no entry yet. In five of six cases the two packets of such a race get different pods.",
+  "The first packet's entry is stored. The second one contradicts it, so insert_failed goes up and the kernel drops the packet.",
+  "glibc gets one answer of two, waits out its 5 second timeout and asks again, one query at a time. That works, and the call goes on.",
+]
+fixes = [
+  "Today, for Debian-based images: add the option single-request-reopen to the pod's dnsConfig. glibc then sends the two queries one after the other, on separate ports.",
+  "For the whole cluster: run NodeLocal DNSCache. Pods then ask a cache on their own node, without address translation or conntrack, and the cache talks to CoreDNS over TCP. This also covers Alpine images, which ignore the glibc option.",
+  "Move the nodes to a kernel of 5.7 or later, for example Ubuntu 22.04 with 5.15, which no longer drops the second packet.",
+  "Lower ndots for this pod to 2. The card partner's name is then tried as it is, which turns four pairs of queries into one. It reduces the problem and doesn't remove it.",
+]
+bad_fixes = [
+  { fix = "Scale CoreDNS up further", why = "more pods make it more likely that the two packets go to different ones. Going from 2 to 6 raised the rate by two thirds" },
+  { fix = "Raise nf_conntrack_max", why = "the table is 7 percent full. The entries clash, they don't run out of space" },
+  { fix = "Only shorten the lookup timeout to 1 second", why = "the packets are still lost, so checkouts hang for one second instead of five, and a slow answer now causes extra retries" },
+]
+lesson = "Exactly five seconds is almost always a DNS timeout. In Kubernetes, look for one lost packet between pod and CoreDNS before you look at CoreDNS itself."
+spoilers = ["dns", "conntrack", "connection tracking", "race condition", "insert_failed", "glibc", "musl", "resolver", "resolv.conf", "aaaa", "ipv6", "same port", "name lookup", "name server"]
