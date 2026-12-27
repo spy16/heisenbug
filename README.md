@@ -41,7 +41,7 @@ Each of these is `key`, `supporting` or `red_herring`. A red herring rules somet
 | `impact` | `per_minute` may be negative. `beats` are people interrupting: a manager, a customer, someone proposing a bad idea |
 | `client.knows` | Everything the client can say when asked. The AI that plays them never sees the truth |
 | `evidence.asks` | Plain words somebody might type or dictate |
-| `evidence.note` | What it meant. Shown only in the debrief |
+| `evidence.note` | What it meant, in sentences somebody could say aloud. Shown in the debrief. If the player gives up, a senior engineer goes through the `key` evidence in file order and says these notes, so put it in the order you would check it |
 | `truth.bad_fixes` | Tempting and wrong or harmful, with the reason |
 
 Use made-up companies and people, documentation IP ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) for public addresses, and nothing from a real employer.
