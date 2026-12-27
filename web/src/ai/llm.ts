@@ -48,7 +48,9 @@ async function askClaude(s: Settings, a: Ask): Promise<string> {
       ...(HAS_FALLBACK.test(s.model) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
     });
     if (res.stop_reason === "refusal") throw new Error("The model declined to answer that. Try wording it differently.");
-    return res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+    const text = res.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+    if (!text.trim()) throw new Error("Anthropic sent an empty answer. Try again, or pick another model.");
+    return text;
   } catch (e) {
     if (e instanceof Anthropic.APIConnectionError) throw new Error("Couldn't reach Anthropic. Check your connection and try again.");
     if (e instanceof Anthropic.APIError) throw new Error(explain("Anthropic", e.status, (e.error as { error?: { message?: string } })?.error?.message ?? e.message));
