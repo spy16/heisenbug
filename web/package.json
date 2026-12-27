@@ -1,0 +1,25 @@
+{
+  "name": "heisenbug-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5230 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 5231 --strictPort",
+    "test": "vitest run",
+    "deploy": "npm test && npm run smoke && npx wrangler@4 deploy",
+    "smoke": "npm run build && node smoke.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
+    "@fontsource/iosevka": "^6.0.0",
+    "preact": "^11.3.0"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.6",
+    "playwright": "^1.66.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

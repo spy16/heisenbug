@@ -12,7 +12,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use case::{Category, Difficulty, Filter};
+use case::{Difficulty, Filter};
 
 #[derive(Parser)]
 #[command(version, about = "Practise debugging production incidents")]
@@ -38,7 +38,7 @@ struct FilterArgs {
     #[arg(short, long, global = true)]
     tag: Vec<String>,
     #[arg(short, long, global = true)]
-    category: Option<Category>,
+    category: Option<String>,
     #[arg(short, long, global = true)]
     difficulty: Option<Difficulty>,
 }
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
     let home = home(cli.home);
     let cases = case::load_all(&home.join("cases"))?;
     let filter = Filter {
-        category: cli.filter.category,
+        category: cli.filter.category.map(|c| c.to_lowercase()),
         difficulty: cli.filter.difficulty,
         tags: cli.filter.tag.iter().map(|t| t.to_lowercase()).collect(),
         ..Filter::default()
@@ -73,6 +73,12 @@ fn main() -> Result<()> {
         .find(|t| !cases.iter().any(|c| c.tags.contains(t)))
     {
         anyhow::bail!("no case has the tag `{tag}`; try `heisenbug tags`");
+    }
+    if let Some(category) = &filter.category {
+        let known = case::categories(&cases);
+        if !known.contains(category) {
+            anyhow::bail!("no category `{category}`; there is {}", known.join(", "));
+        }
     }
     let mut config = config::Config::load()?;
     if let Some(model) = cli.model {

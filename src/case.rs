@@ -12,30 +12,6 @@ use serde::Deserialize;
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, clap::ValueEnum,
 )]
 #[serde(rename_all = "lowercase")]
-pub enum Category {
-    Linux,
-    Network,
-    Data,
-    Containers,
-}
-
-impl Category {
-    pub const ALL: [Self; 4] = [Self::Linux, Self::Network, Self::Data, Self::Containers];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Linux => "linux",
-            Self::Network => "network",
-            Self::Data => "data",
-            Self::Containers => "containers",
-        }
-    }
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, clap::ValueEnum,
-)]
-#[serde(rename_all = "lowercase")]
 pub enum Difficulty {
     Easy,
     Medium,
@@ -66,12 +42,6 @@ impl Difficulty {
     }
 }
 
-impl fmt::Display for Category {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(self.label())
-    }
-}
-
 impl fmt::Display for Difficulty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(self.label())
@@ -83,7 +53,8 @@ impl fmt::Display for Difficulty {
 pub struct Case {
     pub id: String,
     pub title: String,
-    pub category: Category,
+    /// Any name: the cases decide which domains exist.
+    pub category: String,
     pub difficulty: Difficulty,
     /// Topics, shown before play. They must not give the cause away.
     pub tags: Vec<String>,
@@ -394,24 +365,30 @@ fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()>
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
     pub text: String,
-    pub category: Option<Category>,
+    pub category: Option<String>,
     pub difficulty: Option<Difficulty>,
     pub tags: std::collections::BTreeSet<String>,
 }
 
 impl Filter {
     pub fn matches(&self, case: &Case) -> bool {
-        self.category.is_none_or(|c| c == case.category)
+        self.category.as_ref().is_none_or(|c| *c == case.category)
             && self.difficulty.is_none_or(|d| d == case.difficulty)
             && (self.tags.is_empty() || case.tags.iter().any(|t| self.tags.contains(t)))
             && self.text.to_lowercase().split_whitespace().all(|word| {
                 case.title.to_lowercase().contains(word)
                     || case.id.contains(word)
-                    || case.category.label().contains(word)
+                    || case.category.contains(word)
                     || case.difficulty.label().contains(word)
                     || case.tags.iter().any(|t| t.contains(word))
             })
     }
+}
+
+/// Every category in use, in alphabetical order.
+pub fn categories(cases: &[Case]) -> Vec<String> {
+    let set: std::collections::BTreeSet<_> = cases.iter().map(|c| c.category.clone()).collect();
+    set.into_iter().collect()
 }
 
 /// Every tag with how many cases carry it, most common first.
