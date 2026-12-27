@@ -1,0 +1,197 @@
+id = "database-stalls-at-random"
+title = "Database freezes for a second or two, at random"
+category = "linux"
+difficulty = "hard"
+tags = ["linux", "databases", "storage", "disk", "raid", "latency", "postgres"]
+
+hints = [
+  "Writes freeze and cached reads don't. Find out what every commit has to wait for.",
+  "The array as a whole looks healthy. Look at its members one by one.",
+  "One member of md0 answers thousands of times slower than its siblings. Ask the kernel and the drive why.",
+]
+
+[ticket]
+from = "Tomasz, payments backend"
+body = "Every few minutes our Postgres primary seems to freeze for a second or two and then carries on as if nothing happened. Payments time out in bursts. CPU and memory look boring. It began yesterday afternoon, and nobody deployed anything."
+
+[impact]
+summary = "Card payments time out in bursts. Some customers retry and get charged twice."
+sla_minutes = 30
+metrics = [
+  { label = "Failed payments", start = 310, per_minute = 18 },
+  { label = "Possible double charges", start = 9, per_minute = 0.6 },
+  { label = "Revenue at risk", prefix = "$", start = 21400, per_minute = 1250 },
+]
+beats = [
+  { minute = 6, from = "Payments on-call", text = "Another burst just now. 40 timeouts in two seconds, then nothing. This is maddening." },
+  { minute = 14, from = "Ines, head of payments", text = "Finance is asking me about duplicate charges. I need to know if this is getting worse." },
+  { minute = 22, from = "Ines, head of payments", text = "Should we fail over to the replica? I want a yes or no with a reason, please." },
+]
+
+[client]
+persona = "an experienced backend developer who knows Postgres well but not the hardware underneath it"
+environment = "pg-primary-1: bare-metal server, 32 cores, 256 GB RAM, Postgres 15 on XFS, on Linux software RAID 10 (md0) across four SATA SSDs. One streaming replica on identical hardware."
+knows = [
+  "The freezes started yesterday at around 14:00. There was no deploy, config change or schema change.",
+  "Traffic is normal for this time of the month.",
+  "During a freeze, everything that writes gets stuck, and simple reads that hit memory are fine.",
+  "The replica does not have the freezes. It lags briefly after each one and catches up.",
+  "The hardware is about four years old. Another team handles the data centre, and you have not spoken to them.",
+  "You already tried raising max_wal_size this morning because you suspected checkpoints. It made no difference.",
+]
+
+[[evidence]]
+id = "pg-waits"
+title = "What Postgres sessions wait on during a freeze"
+command = "SELECT wait_event_type, wait_event, count(*) FROM pg_stat_activity WHERE state = 'active' GROUP BY 1, 2 ORDER BY 3 DESC;"
+asks = ["pg_stat_activity", "wait events", "what are queries waiting on", "are there locks", "blocked queries"]
+role = "supporting"
+note = "Sessions wait on the WAL reaching disk, not on row locks. The problem is below Postgres."
+output = '''
+ wait_event_type |  wait_event   | count
+-----------------+---------------+-------
+ LWLock          | WALWrite      |    61
+ IO              | WALSync       |     1
+ IO              | DataFileRead  |     2
+                 |               |     1
+(4 rows)
+'''
+
+[[evidence]]
+id = "pg-log"
+title = "Postgres log"
+command = "tail -8 /var/log/postgresql/postgresql-15-main.log"
+asks = ["postgres logs", "database logs", "checkpoint logs", "slow query log"]
+role = "red_herring"
+note = "The slow statements are plain commits, and the checkpoint is well spread out. Its sync phase has one very slow file, which points at storage rather than at checkpoint tuning."
+output = '''
+10:41:07 UTC LOG:  duration: 1874.220 ms  statement: COMMIT
+10:41:07 UTC LOG:  duration: 1871.904 ms  statement: COMMIT
+10:41:07 UTC LOG:  duration: 1869.311 ms  statement: COMMIT
+10:44:30 UTC LOG:  checkpoint complete: wrote 20417 buffers (0.2%); 0 WAL file(s) added, 0 removed, 11 recycled; write=269.6 s, sync=2.113 s, total=271.9 s; sync files=212, longest=1.902 s, average=0.010 s
+10:46:52 UTC LOG:  duration: 2051.660 ms  statement: COMMIT
+10:46:52 UTC LOG:  duration: 2050.102 ms  statement: COMMIT
+'''
+
+[[evidence]]
+id = "iostat"
+title = "Per-device I/O statistics during a freeze"
+command = "iostat -xm 1 sda sdb sdc sdd md0"
+asks = ["iostat", "disk latency", "check io", "is the disk slow", "io wait"]
+role = "key"
+note = "Three members answer in under a millisecond. sdc takes almost two seconds with a tiny load. A RAID 10 write must reach both mirrors, so one slow member stalls the whole array."
+output = '''
+Device            r/s     w/s     rMB/s     wMB/s   r_await   w_await  aqu-sz  %util
+sda             41.00  388.00      0.64      9.12      0.21      0.34    0.14   3.90
+sdb             38.00  388.00      0.59      9.12      0.22      0.35    0.14   3.80
+sdc              2.00    6.00      0.03      0.14   1722.50   1894.17   14.81 100.00
+sdd             44.00  379.00      0.69      8.97      0.20      0.33    0.13   3.70
+md0            125.00  401.00      1.95      9.40      0.00      0.00    0.00   0.00
+'''
+
+[[evidence]]
+id = "mdstat"
+title = "Software RAID status"
+command = "cat /proc/mdstat"
+asks = ["raid status", "is the raid degraded", "mdadm detail", "mdstat"]
+role = "red_herring"
+note = "All four members are up, which looks reassuring. md only ejects a disk on write errors it cannot recover from. A disk that is slow but eventually succeeds stays in."
+output = '''
+Personalities : [raid10]
+md0 : active raid10 sdd1[3] sdc1[2] sdb1[1] sda1[0]
+      3750481920 blocks super 1.2 512K chunks 2 near-copies [4/4] [UUUU]
+      bitmap: 5/28 pages [20KB], 65536KB chunk
+
+unused devices: <none>
+'''
+
+[[evidence]]
+id = "smart-sdc"
+title = "Health data for the third drive"
+command = "smartctl -a /dev/sdc | egrep 'Model|result|Realloc|Pending|Uncorrect|Timeout|CRC|Wear'"
+asks = ["smartctl", "SMART health", "is a disk failing", "disk health"]
+role = "key"
+note = "Reallocated and pending sectors with command timeouts mean the drive is retrying internally. The overall 'PASSED' only checks vendor thresholds and says little."
+output = '''
+Device Model:     SAMSUNG MZ7LH1T9HMLT-00005
+SMART overall-health self-assessment test result: PASSED
+  5 Reallocated_Sector_Ct   0x0033   091   091   010    Pre-fail  Always       -       412
+177 Wear_Leveling_Count     0x0013   071   071   005    Pre-fail  Always       -       1893
+187 Reported_Uncorrect      0x0032   099   099   000    Old_age   Always       -       37
+188 Command_Timeout         0x0032   100   099   000    Old_age   Always       -       58
+197 Current_Pending_Sector  0x0032   099   099   000    Old_age   Always       -       96
+199 UDMA_CRC_Error_Count    0x003e   100   100   000    Old_age   Always       -       0
+'''
+
+[[evidence]]
+id = "smart-others"
+title = "Health data for the other three drives"
+command = "for d in sda sdb sdd; do smartctl -A /dev/$d | egrep 'Realloc|Pending|Command_Timeout'; done"
+asks = ["compare SMART on other disks", "are the other disks healthy", "smartctl sda sdb sdd"]
+role = "supporting"
+note = "The other three are clean, so replacing one drive is enough, though all four are the same age."
+output = '''
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+188 Command_Timeout         0x0032   100   100   000    Old_age   Always       -       0
+197 Current_Pending_Sector  0x0032   100   100   000    Old_age   Always       -       0
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+188 Command_Timeout         0x0032   100   100   000    Old_age   Always       -       0
+197 Current_Pending_Sector  0x0032   100   100   000    Old_age   Always       -       0
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+188 Command_Timeout         0x0032   100   100   000    Old_age   Always       -       0
+197 Current_Pending_Sector  0x0032   100   100   000    Old_age   Always       -       0
+'''
+
+[[evidence]]
+id = "dmesg"
+title = "Kernel messages"
+command = "dmesg -T | tail -8"
+asks = ["dmesg", "kernel log", "hardware errors", "ata errors"]
+role = "key"
+note = "ata3 commands time out and the link is reset each time. The array waits for this. Follow ata3 to sdc through /dev/disk/by-path."
+output = '''
+[Thu Jun 12 10:41:07 2025] ata3.00: exception Emask 0x0 SAct 0x7000 SErr 0x0 action 0x6 frozen
+[Thu Jun 12 10:41:07 2025] ata3.00: failed command: WRITE FPDMA QUEUED
+[Thu Jun 12 10:41:07 2025] ata3: hard resetting link
+[Thu Jun 12 10:41:07 2025] ata3: SATA link up 6.0 Gbps (SStatus 133 SControl 300)
+[Thu Jun 12 10:41:07 2025] ata3.00: configured for UDMA/133
+[Thu Jun 12 10:41:07 2025] ata3: EH complete
+'''
+
+[[evidence]]
+id = "vmstat"
+title = "Memory and CPU overview"
+command = "vmstat 1 5"
+asks = ["check cpu", "check memory", "is it swapping", "vmstat", "top", "load"]
+role = "red_herring"
+note = "No swapping and an idle CPU. The blocked processes in column b are waiting on I/O."
+output = '''
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd     free   buff    cache   si   so    bi    bo   in    cs us sy id wa st
+ 2  0      0 18211640  41280 171902816    0    0  1920  9420 21044 38120  6  2 92  0  0
+ 1  0      0 18210112  41280 171903104    0    0  2012  9388 20870 37722  6  2 92  0  0
+ 0 63      0 18209880  41280 171903200    0    0    96   140  8122  9034  1  1 79 19  0
+ 0 64      0 18209872  41280 171903200    0    0    64    88  7980  8871  1  1 78 20  0
+ 3  0      0 18204416  41280 171905536    0    0  2208 14310 24511 44210  8  3 89  0  0
+'''
+
+[truth]
+root_cause = "One SSD in the RAID 10 array, sdc, is failing. It times out and retries commands internally without returning a hard error, so md keeps it in the array and every write that touches its mirror waits up to two seconds."
+chain = [
+  "sdc started developing bad cells yesterday, and some commands began to hit internal retries and timeouts.",
+  "The kernel resets the ata3 link and retries. The write then succeeds, so md never sees a failure and never ejects the disk.",
+  "A RAID 10 write finishes only when both mirror copies are written, so it is as slow as the slowest member.",
+  "Postgres commits wait for the WAL flush, so one stuck flush holds up every committing session.",
+]
+fixes = [
+  "Fail the disk out of the array on purpose with mdadm --fail and --remove on sdc1. Latency recovers at once because the mirror partner serves alone. Then replace the drive and rebuild.",
+  "Failing over to the healthy replica first is also sound, followed by replacing the drive.",
+  "Alert on per-device latency and SMART attributes, not only on array state.",
+]
+bad_fixes = [
+  { fix = "Tune checkpoints or WAL settings", why = "the flush is waiting on hardware, and no setting makes a failing drive answer" },
+  { fix = "Turn off fsync or synchronous_commit", why = "it hides the stall by risking lost or corrupted payment data on a crash" },
+  { fix = "Pull a drive without checking which one it is", why = "removing sdc's mirror partner would leave only the failing copy of that data" },
+]
+lesson = "A slow disk can be worse than a dead one, because redundancy only reacts to failure. Always look at latency for each member, and don't trust an overall SMART PASSED."
+spoilers = ["sdc", "failing disk", "failing drive", "bad sector", "smart", "dying"]
