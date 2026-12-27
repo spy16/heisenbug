@@ -27,7 +27,7 @@ use text::Input;
 
 use crate::{
     ai::{Brain, Prompts, Turn, Verdict},
-    case::{Case, Category, Difficulty, Filter, tag_counts},
+    case::{Case, Difficulty, Filter, categories, tag_counts},
     config::Config,
     game::{Entry, Session},
     store::{Record, Store},
@@ -96,6 +96,7 @@ enum Reply {
 pub struct App {
     cases: Vec<Arc<Case>>,
     tags: Vec<(String, usize)>,
+    categories: Vec<String>,
     store: Store,
     config: Config,
     prompts: Arc<Prompts>,
@@ -135,6 +136,7 @@ impl App {
         let now = Instant::now();
         Ok(Self {
             tags: tag_counts(&cases),
+            categories: categories(&cases),
             cases: cases.into_iter().map(Arc::new).collect(),
             records: store.records()?,
             store,
@@ -553,7 +555,7 @@ impl App {
             KeyCode::Char('?') | KeyCode::F(1) => self.popup = Some(Popup::Help),
             KeyCode::Char('z') => self.calm = !self.calm,
             KeyCode::Char('c') => {
-                self.filter.category = next(&Category::ALL, self.filter.category);
+                self.filter.category = next(&self.categories, self.filter.category.take());
                 self.selected = 0;
             }
             KeyCode::Char('d') => {
@@ -787,10 +789,10 @@ impl App {
     }
 }
 
-fn next<T: Copy + PartialEq>(all: &[T], current: Option<T>) -> Option<T> {
+fn next<T: Clone + PartialEq>(all: &[T], current: Option<T>) -> Option<T> {
     match current {
-        None => all.first().copied(),
-        Some(c) => all.iter().skip_while(|x| **x != c).nth(1).copied(),
+        None => all.first().cloned(),
+        Some(c) => all.iter().skip_while(|x| **x != c).nth(1).cloned(),
     }
 }
 

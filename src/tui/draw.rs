@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     ai::{CauseGrade, FixGrade},
-    case::{Case, Category, Difficulty, Evidence, Role},
+    case::{Case, Difficulty, Evidence, Role},
     game::{Entry, MAX_ATTEMPTS, Status, clock},
 };
 
@@ -206,7 +206,7 @@ impl App {
         self.selected = self.selected.min(visible.len().saturating_sub(1));
 
         let mut filters = Vec::new();
-        filters.extend(self.filter.category.map(|c| c.to_string()));
+        filters.extend(self.filter.category.clone());
         filters.extend(self.filter.difficulty.map(|d| d.to_string()));
         filters.extend(self.filter.tags.iter().map(|t| format!("#{t}")));
         if self.unsolved_only {
@@ -558,7 +558,7 @@ impl App {
                 ("Give up".into(), WARN)
             }
             Popup::Stats => {
-                stats(&mut lines, &self.cases, &self.records);
+                stats(&mut lines, &self.cases, &self.categories, &self.records);
                 ("Your record".into(), ACCENT)
             }
             Popup::Tags { cursor } => {
@@ -985,6 +985,7 @@ fn help(out: &mut Vec<Line<'static>>, width: usize) {
 fn stats(
     out: &mut Vec<Line<'static>>,
     cases: &[std::sync::Arc<Case>],
+    categories: &[String],
     records: &std::collections::HashMap<String, crate::store::Record>,
 ) {
     let row = |out: &mut Vec<Line<'static>>, label: &str, color: Color, group: Vec<&Case>| {
@@ -1007,15 +1008,15 @@ fn stats(
             dim(average.map_or(String::new(), |a| format!("  average best {a}"))),
         ]));
     };
-    for c in Category::ALL {
+    for c in categories {
         row(
             out,
-            c.label(),
+            c,
             ACCENT,
             cases
                 .iter()
                 .map(|x| &**x)
-                .filter(|x| x.category == c)
+                .filter(|x| x.category == *c)
                 .collect(),
         );
     }

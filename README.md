@@ -1,19 +1,42 @@
 # heisenbug
 
-Practise debugging production incidents in your terminal.
+Practise debugging production incidents. You get a ticket from a stressed
+client. Ask questions, have commands run in plain words, rule out the wrong
+leads, then name the root cause and a fix. Meanwhile the SLA clock runs, the
+damage grows and people keep interrupting you.
 
-You get a ticket from a stressed client. Ask questions, run commands in plain
-words, rule out the wrong leads, then submit a root cause and a fix. Meanwhile
-the SLA clock runs, the damage grows and people keep interrupting you.
-
-An AI plays the client and grades your answer. It never makes up the incident:
+An AI plays the people and grades your answer. It never makes up the incident:
 every case has a fixed cause and pre-written evidence.
 
-## Play
+| | |
+|---|---|
+| **Web** ([`web/`](web)) | [heisenbug.spy16.in](https://heisenbug.spy16.in), on phone or desktop, with your own AI key |
+| **Terminal** (this folder) | a Rust app |
+| **Cases** (`cases/`) | shared by both, in [heisenbug-cases](https://github.com/spy16/heisenbug-cases) |
+
+## Web
+
+Static files and no server: the browser talks to the AI provider directly, so the
+player's key never reaches us. `web/public/_headers` makes the browser enforce it,
+by listing the only addresses the page may contact. The case library is read from
+GitHub, so a new case needs no deploy.
+
+```sh
+cd web && npm install
+npm run dev
+npm test            # rules and prompts plumbing
+npm run smoke       # plays a case in a real browser (npx playwright install chromium)
+npm run deploy      # both of the above, then Cloudflare
+```
+
+The AI's instructions are in `web/src/ai/prompts/`.
+
+## Terminal
 
 You need a recent stable Rust toolchain.
 
 ```sh
+git submodule update --init  # fetches the cases
 cargo install --path .     # keep this folder: cases and prompts are read from it
 heisenbug
 ```
@@ -57,17 +80,12 @@ model is thinking. You can leave at any time and resume later.
 
 ## Write a case
 
-Add `cases/<category>/<id>.toml`, using an existing case as the template
-(spoilers!), and run `heisenbug validate`. The validator checks that a case is
-complete and that nothing the player sees early contains one of its `spoilers`.
+See [heisenbug-cases](https://github.com/spy16/heisenbug-cases) (spoilers!). To
+bring new cases into the terminal game, run `git submodule update --remote cases`
+and then `heisenbug validate`.
 
-- `evidence.role` is `key`, `supporting` or `red_herring`. Missing a key item costs points.
-- `evidence.asks` lists plain-language ways to ask for it.
-- `client.knows` is everything the client can say. The AI playing the client never sees the truth.
-- Tags are visible before play, so tag the topic and not the cause.
-
-The AI's instructions are in `prompts/`. Changes to cases and prompts apply on
-the next start, without recompiling.
+The terminal game's AI instructions are in `prompts/`. Changes to cases and
+prompts apply on the next start, without recompiling.
 
 ## Files
 
