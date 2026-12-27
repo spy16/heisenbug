@@ -17,7 +17,7 @@ const library = {
     impact: { summary: "Smoke", sla_minutes: 10, metrics: [{ label: "Alarms", start: 1, per_minute: 1 }], beats: [] },
     client: { persona: "calm", environment: "a room", knows: ["it smells"] },
     evidence: [evidence("rack", "key"), evidence("fuse", "key")],
-    truth: { root_cause: "THE CAUSE", chain: ["a", "b"], fixes: ["f"], bad_fixes: [{ fix: "b", why: "w" }], lesson: "Look first.", spoilers: ["xyzzy"] },
+    truth: { root_cause: "THE CAUSE", chain: ["a", "b"], fixes: ["Point it at /etc/letsencrypt/live/api.example.com/a/long/path/with/no/spaces/fullchain.pem"], bad_fixes: [{ fix: "b", why: "w" }], lesson: "Look first.", spoilers: ["xyzzy"] },
   }],
 };
 const reply = (system, ask) =>
@@ -73,6 +73,8 @@ await page.getByRole("button", { name: "Solve" }).click();
 await say("I know it all", ".review");
 const debrief = await page.locator(".debrief").innerText();
 for (const text of ["100/100", "300 XP", "THE CAUSE", "WELL DONE", "Look first."]) assert.ok(debrief.replace(/\s*\/\s*/, "/").includes(text), `debrief shows ${text}`);
+const wide = await page.locator(".debrief").evaluate((d) => [...d.querySelectorAll("li, p")].filter((e) => e.getBoundingClientRect().right > d.getBoundingClientRect().right).length);
+assert.equal(wide, 0, "long words wrap inside the debrief");
 assert.equal(calls.site, loaded, "nothing is fetched from the site once it has loaded");
 assert.deepEqual(problems, []);
 await browser.close();
