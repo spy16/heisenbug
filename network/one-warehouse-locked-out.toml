@@ -1,0 +1,314 @@
+id = "one-warehouse-locked-out"
+title = "One warehouse can't reach a server that everyone else can use"
+category = "network"
+difficulty = "hard"
+tags = ["network", "linux", "tcp", "servers"]
+
+hints = [
+  "Follow one connection attempt from Leeds. Where is the last place you can see it, and what happens there?",
+  "The packets do reach the server, and nothing in its firewall stops them. Ask the server the opposite question: how would it reach Leeds?",
+  "Compare the server's addresses and routes with the network Leeds is in. Which way would an answer leave, and does the kernel accept a packet that came in the other way?",
+]
+
+[ticket]
+from = "Gareth, Leeds warehouse"
+body = "Since the early shift started, none of our scanners or PCs can connect to the warehouse system. It just times out. Bristol, Derby and the head office are working on it as if nothing happened. The network people looked at their firewall and say our traffic is allowed and goes through. So it leaves here, it's allowed, and it never comes back."
+
+[impact]
+summary = "The Leeds warehouse can't pick orders, and the shops it supplies get no delivery today."
+sla_minutes = 35
+metrics = [
+  { label = "Order lines waiting in Leeds", start = 1650, per_minute = 33 },
+  { label = "Shops without a delivery today", start = 2, per_minute = 0.4, limit = 38 },
+]
+beats = [
+  { minute = 6, from = "Network team", text = "We see your packets, we allow them, we forward them. It is the server or the application. Not the network." },
+  { minute = 14, from = "Application vendor", text = "The software is running fine for your other sites. We don't see anything from Leeds. It has to be the network." },
+  { minute = 22, from = "Gareth, Leeds warehouse", text = "I have forty people with nothing to do. Shall I send the first half home?" },
+]
+
+[client]
+persona = "a calm shift manager with some technical interest, tired of being passed between two teams that both say it's the other one"
+environment = "The warehouse system runs on wms-1 (10.20.1.15, port 8443, Ubuntu 22.04) in the central server room. The sites reach it through the company network and its router 10.20.1.1: Leeds is 10.30.40.0/24, Bristol 10.31.40.0/24, Derby 10.32.40.0/24, and the head office 10.10.4.0/24."
+knows = [
+  "The first scanner failed at 05:55 this morning, Tuesday. The late shift finished at 20:00 yesterday, and everything worked until then.",
+  "It affects every device in Leeds, scanners and PCs alike. Bristol, Derby and the head office are fine.",
+  "It is always a timeout. You have never seen 'connection refused' or an error page.",
+  "Everything else works in Leeds: mail, the intranet, and the label server, which stands in the same server room as wms-1.",
+  "The network team says that nothing in the network was changed for two weeks.",
+  "The warehouse software wasn't updated. Somebody restarted it at 06:20, just in case. It didn't help.",
+  "Yesterday evening the infrastructure team connected wms-1 to the new backup network. They were pleased: the backup took 40 minutes instead of three hours. They checked the warehouse system from the head office afterwards, and it worked.",
+]
+
+[[evidence]]
+id = "connect-tests"
+title = "Connection tests from Leeds and from the head office"
+command = "nc -vz -w 10 <server> <port>; ping -c 4 -W 1 10.20.1.15"
+asks = ["telnet", "nc", "can they connect", "curl from leeds", "exact error", "ping from leeds", "is the port open"]
+role = "supporting"
+note = "From Leeds, wms-1 answers neither TCP nor ping, so it isn't about the port or the application. The label server next to it does answer. Whatever this is, it concerns only this pair."
+output = '''
+== PC in Leeds (10.30.40.21)
+nc: connect to 10.20.1.15 port 8443 (tcp) timed out: Operation now in progress
+Connection to 10.20.1.22 631 port [tcp/ipp] succeeded!     (label server)
+4 packets transmitted, 0 received, 100% packet loss, time 3071ms
+
+== PC in the head office (10.10.4.77)
+Connection to 10.20.1.15 8443 port [tcp/*] succeeded!
+4 packets transmitted, 4 received, 0% packet loss, time 3004ms
+'''
+
+[[evidence]]
+id = "traceroute"
+title = "Path from Leeds to the server"
+command = "traceroute -n -m 6 10.20.1.15   # on 10.30.40.21, then on 10.10.4.77"
+asks = ["traceroute", "mtr", "where does it stop", "network path", "routing from leeds"]
+role = "supporting"
+note = "The path is fine up to the router in the server room. Only the last step is silent. That can mean the packet doesn't arrive or that the answer doesn't come back, and traceroute can't tell which."
+output = '''
+== from Leeds
+traceroute to 10.20.1.15 (10.20.1.15), 6 hops max, 60 byte packets
+ 1  10.30.40.1  0.412 ms  0.388 ms  0.401 ms
+ 2  10.255.30.1  7.914 ms  7.902 ms  7.931 ms
+ 3  * * *
+ 4  * * *
+ 5  * * *
+ 6  * * *
+
+== from the head office
+traceroute to 10.20.1.15 (10.20.1.15), 6 hops max, 60 byte packets
+ 1  10.10.4.1  0.377 ms  0.369 ms  0.352 ms
+ 2  10.255.10.1  2.118 ms  2.104 ms  2.121 ms
+ 3  10.20.1.15  2.390 ms  2.377 ms  2.402 ms
+'''
+
+[[evidence]]
+id = "network-firewall"
+title = "Traffic log of the company firewall"
+command = "firewall traffic log, destination 10.20.1.15, 06:50 to 06:52"
+asks = ["firewall logs", "is the firewall blocking", "network team's logs", "firewall rules", "is leeds allowed"]
+role = "red_herring"
+note = "The network team is right: Leeds is allowed and forwarded. But look at the last columns. Not one byte ever came back, and the sessions simply expired."
+output = '''
+TIME      SOURCE        DEST         PORT   ACTION   BYTES OUT   BYTES BACK   END REASON
+06:50:07  10.30.40.21   10.20.1.15   8443   allow    296         0            aged-out
+06:50:09  10.30.40.63   10.20.1.15   8443   allow    296         0            aged-out
+06:50:12  10.31.40.17   10.20.1.15   8443   allow    4182        18840        tcp-fin
+06:50:14  10.30.40.35   10.20.1.15   8443   allow    296         0            aged-out
+06:50:15  10.10.4.77    10.20.1.15   8443   allow    2920        9611         tcp-fin
+'''
+
+[[evidence]]
+id = "capture"
+title = "Packets on the server while Leeds tries to connect"
+command = "ssh wms-1 \"tcpdump -nn -i any 'tcp port 8443 and (host 10.30.40.21 or host 10.10.4.77)'\""
+asks = ["tcpdump", "packet capture", "do packets arrive at the server", "does the server answer", "wireshark", "capture on wms-1"]
+role = "key"
+note = "This settles the argument. The SYNs from Leeds arrive on eth0, and wms-1 answers none of them, on any interface. The one from the head office is answered at once. The server drops them, after tcpdump and before TCP."
+output = '''
+06:52:11.204118 eth0  In  IP 10.30.40.21.41588 > 10.20.1.15.8443: Flags [S], seq 2378895606, win 64240, options [mss 1460,sackOK,TS val 1450682896 ecr 0,nop,wscale 7], length 0
+06:52:12.223540 eth0  In  IP 10.30.40.21.41588 > 10.20.1.15.8443: Flags [S], seq 2378895606, win 64240, options [mss 1460,sackOK,TS val 1450683915 ecr 0,nop,wscale 7], length 0
+06:52:14.239712 eth0  In  IP 10.30.40.21.41588 > 10.20.1.15.8443: Flags [S], seq 2378895606, win 64240, options [mss 1460,sackOK,TS val 1450685931 ecr 0,nop,wscale 7], length 0
+06:52:15.870233 eth0  In  IP 10.10.4.77.50912 > 10.20.1.15.8443: Flags [S], seq 901174420, win 64240, options [mss 1460,sackOK,TS val 772019331 ecr 0,nop,wscale 7], length 0
+06:52:15.870291 eth0  Out IP 10.20.1.15.8443 > 10.10.4.77.50912: Flags [S.], seq 3315520148, ack 901174421, win 65160, options [mss 1460,sackOK,TS val 2041187265 ecr 772019331,nop,wscale 7], length 0
+06:52:15.872402 eth0  In  IP 10.10.4.77.50912 > 10.20.1.15.8443: Flags [.], ack 1, win 502, options [nop,nop,TS val 772019333 ecr 2041187265], length 0
+06:52:18.335904 eth0  In  IP 10.30.40.21.41588 > 10.20.1.15.8443: Flags [S], seq 2378895606, win 64240, options [mss 1460,sackOK,TS val 1450690027 ecr 0,nop,wscale 7], length 0
+'''
+
+[[evidence]]
+id = "host-firewall"
+title = "Firewall on the server itself"
+command = "ssh wms-1 'ufw status; iptables -S; systemctl is-active fail2ban'"
+asks = ["iptables", "ufw", "nftables", "local firewall", "is leeds banned", "fail2ban", "security rules on the server"]
+role = "red_herring"
+note = "The obvious suspect, and it is innocent. There are no rules at all, and nothing that bans addresses."
+output = '''
+Status: inactive
+-P INPUT ACCEPT
+-P FORWARD ACCEPT
+-P OUTPUT ACCEPT
+inactive
+'''
+
+[[evidence]]
+id = "listener"
+title = "The listening port on the server"
+command = "ssh wms-1 'ss -ltn sport = :8443; nstat -az TcpExtListenOverflows TcpExtListenDrops'"
+asks = ["is the service listening", "ss -ltn", "netstat", "which address does it listen on", "listen backlog"]
+role = "red_herring"
+note = "It listens on all addresses and the queue is empty. Nothing here treats Leeds differently."
+output = '''
+State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+LISTEN 0      511          0.0.0.0:8443      0.0.0.0:*
+#kernel
+TcpExtListenOverflows           0                  0.0
+TcpExtListenDrops               0                  0.0
+'''
+
+[[evidence]]
+id = "app-log"
+title = "Requests per site in the warehouse system's log"
+command = "ssh wms-1 'wms-logstat --by site --hourly --since yesterday 18:00'"
+asks = ["application logs", "server logs", "requests from leeds", "errors in the application", "when did leeds stop"]
+role = "supporting"
+note = "Leeds didn't fail in the application. It never reached it today. The last request came at the end of yesterday's late shift, so whatever changed did so between 20:00 and 05:55."
+output = '''
+HOUR           LEEDS   BRISTOL   DERBY   OFFICE   ERRORS
+Mon 18:00      5120    4875      3990    212      0
+Mon 19:00      4406    4102      3517    96       0
+Mon 20 - 05    0       0         0       38       0
+Tue 05:00      0       611       402     5        0
+Tue 06:00      0       5043      4120    61       0
+'''
+
+[[evidence]]
+id = "network-config"
+title = "Network configuration of the server"
+command = "ssh wms-1 'ip -br addr; ip route'"
+asks = ["ip addr", "ip route", "routing table", "network interfaces", "netmask", "ip configuration", "default gateway"]
+role = "key"
+note = "eth1 has the prefix /16, so the kernel believes that all of 10.30.0.0 to 10.30.255.255 is attached to it directly. Leeds, 10.30.40.0/24, falls inside. Bristol, Derby and the office don't."
+output = '''
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0             UP             10.20.1.15/24 fe80::250:56ff:fe8a:1c02/64
+eth1             UP             10.30.200.15/16 fe80::250:56ff:fe8a:77e1/64
+default via 10.20.1.1 dev eth0 proto static
+10.20.1.0/24 dev eth0 proto kernel scope link src 10.20.1.15
+10.30.0.0/16 dev eth1 proto kernel scope link src 10.30.200.15
+'''
+
+[[evidence]]
+id = "way-back"
+title = "From the server to a PC in Leeds"
+command = "ssh wms-1 'ip route get 10.30.40.21; ip route get 10.31.40.17; ping -c 3 10.30.40.21; ip neigh show 10.30.40.21'"
+asks = ["ping leeds from the server", "ip route get", "can the server reach leeds", "return path", "arp table", "test from the server"]
+role = "key"
+note = "To Bristol the server uses the router. For Leeds it shouts into the backup network and waits for a reply that can't come. The way back differs from the way in."
+output = '''
+10.30.40.21 dev eth1 src 10.30.200.15 uid 0
+    cache
+10.31.40.17 via 10.20.1.1 dev eth0 src 10.20.1.15 uid 0
+    cache
+PING 10.30.40.21 (10.30.40.21) 56(84) bytes of data.
+From 10.30.200.15 icmp_seq=1 Destination Host Unreachable
+From 10.30.200.15 icmp_seq=2 Destination Host Unreachable
+From 10.30.200.15 icmp_seq=3 Destination Host Unreachable
+
+--- 10.30.40.21 ping statistics ---
+3 packets transmitted, 0 received, +3 errors, 100% packet loss, time 2047ms
+10.30.40.21 dev eth1 FAILED
+'''
+
+[[evidence]]
+id = "kernel-counters"
+title = "Packet counters of the server's kernel over ten seconds"
+command = "ssh wms-1 'nstat -n; sleep 10; nstat -z IpInReceives IpInDiscards IpInAddrErrors TcpInErrs TcpExtTCPTimeouts TcpExtIPReversePathFilter'"
+asks = ["nstat", "netstat -s", "dropped packets", "is the kernel dropping packets", "packet statistics", "interface errors"]
+role = "key"
+note = "Here are the missing packets. IPReversePathFilter counts packets that came in on one interface although the kernel would answer through another. It is the only place where this drop leaves a trace."
+output = '''
+#kernel
+IpInReceives                    9127               0.0
+IpInAddrErrors                  0                  0.0
+IpInDiscards                    0                  0.0
+TcpInErrs                       0                  0.0
+TcpExtTCPTimeouts               0                  0.0
+TcpExtIPReversePathFilter       214                0.0
+'''
+
+[[evidence]]
+id = "sysctl"
+title = "Network hardening settings of the server"
+command = "ssh wms-1 'sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.eth0.rp_filter net.ipv4.conf.eth1.rp_filter net.ipv4.conf.all.log_martians; grep -rn rp_filter /etc/sysctl.d'"
+asks = ["sysctl", "rp_filter", "kernel settings", "reverse path filter", "hardening", "log_martians"]
+role = "supporting"
+note = "1 is strict mode: accept a packet only from the interface that leads back to its sender. log_martians is off, so the drops aren't logged. The setting is old and harmless on a server with one network. The new interface gave it something to reject."
+output = '''
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.eth0.rp_filter = 1
+net.ipv4.conf.eth1.rp_filter = 1
+net.ipv4.conf.all.log_martians = 0
+/etc/sysctl.d/10-network-security.conf:4:net.ipv4.conf.default.rp_filter=2
+/etc/sysctl.d/10-network-security.conf:5:net.ipv4.conf.all.rp_filter=2
+/etc/sysctl.d/90-hardening.conf:11:net.ipv4.conf.default.rp_filter=1
+/etc/sysctl.d/90-hardening.conf:12:net.ipv4.conf.all.rp_filter=1
+'''
+
+[[evidence]]
+id = "dmesg"
+title = "Kernel messages"
+command = "ssh wms-1 'dmesg -T | tail -2'"
+asks = ["dmesg", "kernel log", "hardware errors", "syslog", "link down"]
+role = "supporting"
+note = "No errors and no word about dropped packets. The only news is a second network interface that came up yesterday at 21:38."
+output = '''
+[Mon Dec  1 21:38:52 2025] vmxnet3 0000:13:00.0 eth1: NIC Link is Up 10000 Mbps
+[Mon Dec  1 21:38:52 2025] IPv6: ADDRCONF(NETDEV_CHANGE): eth1: link becomes ready
+'''
+
+[[evidence]]
+id = "changes"
+title = "Infrastructure team's change from Monday evening"
+command = "cat changes/INF-1180.md; git -C wms-1-etc log -p -1 -- netplan/"
+asks = ["what changed", "recent changes", "what did the infrastructure team do", "backup network", "change log", "git log", "netplan"]
+role = "key"
+note = "The plan says 10.30.200.0/24 and the file says /16. The backup works with either, and the test from the head office couldn't notice."
+output = '''
+INF-1180  wms-1: second interface for backups
+Backup network: 10.30.200.0/24 (VLAN 230). Backup server 10.30.200.10.
+wms-1 gets 10.30.200.15. No gateway needed.
+Mon 21:55  backup test: ok, 41 min
+Mon 22:40  warehouse system from head office: ok. Closed.
+
+commit 1d77e60
+Date:   Mon Dec 1 21:38:40 2025 +0000
+
+    INF-1180 add backup interface
+
+     eth0:
+       addresses: [10.20.1.15/24]
+       routes:
+         - to: default
+           via: 10.20.1.1
++    eth1:
++      addresses: [10.30.200.15/16]
+'''
+
+[[evidence]]
+id = "server-health"
+title = "Load, memory and uptime of the server"
+command = "ssh wms-1 'uptime; grep -E \"MemTotal|MemAvail\" /proc/meminfo; df -h / | tail -1; systemctl show wms -p NRestarts,ActiveEnterTimestamp'"
+asks = ["server cpu", "server memory", "disk space", "is the application restarting", "did the server reboot", "is the server overloaded"]
+role = "red_herring"
+note = "Healthy, and the only restart is the one somebody did by hand at 06:20."
+output = '''
+ 06:54:30 up 118 days,  9:16,  2 users,  load average: 0.94, 0.88, 0.71
+MemTotal:       65843204 kB
+MemAvailable:   40218832 kB
+/dev/sda2       295G  102G  178G  37% /
+NRestarts=0
+ActiveEnterTimestamp=Tue 2025-12-02 06:20:14 UTC
+'''
+
+[truth]
+root_cause = "The new backup interface on wms-1 was configured with the prefix /16 instead of /24. The server now takes the whole of 10.30.0.0/16 for its local backup network, and that includes Leeds. Packets from Leeds arrive on eth0, but the way back points to eth1, so the kernel's strict reverse path filter drops them without an answer or a log entry."
+chain = [
+  "On Monday at 21:38 eth1 was added with 10.30.200.15/16. The backup network is really 10.30.200.0/24.",
+  "The wrong prefix created a direct route for 10.30.0.0/16 through eth1. It is more specific than the default route, so it wins for every address in Leeds, 10.30.40.0/24.",
+  "Connections from Leeds still arrive through the router on eth0.",
+  "With rp_filter = 1 the kernel drops a packet if it wouldn't use the same interface to reach the sender. That happens before the local firewall and before TCP, and without a log entry.",
+  "Bristol, Derby and the office lie outside 10.30.0.0/16, so they notice nothing. Leeds was closed when the change was made and tested.",
+]
+fixes = [
+  "Correct the prefix of eth1 to /24 and apply it. Then ip route get 10.30.40.21 must show the router on eth0. Backups keep working, because the backup server is inside the /24.",
+  "Test a change like this from every site, or at least compare ip route before and after it.",
+  "Turn on log_martians, or alert on TcpExtIPReversePathFilter, so that this kind of drop is visible.",
+]
+bad_fixes = [
+  { fix = "Turn off the reverse path filter", why = "wms-1 would accept the packets and send its answers into the backup network, where Leeds doesn't exist. Leeds would still time out" },
+  { fix = "Open the firewall for Leeds", why = "neither firewall blocks anything. Leeds is allowed on the way, and the server has no rules" },
+  { fix = "Add a static route for Leeds on wms-1", why = "it would bring Leeds back, but every other network in 10.30.0.0/16 stays cut off and the real mistake stays in the file" },
+  { fix = "Restart the application or the server", why = "the wrong prefix is in the configuration and comes back with every boot" },
+]
+lesson = "If packets arrive and the server says nothing, ask the server for its route back to the sender. One wrong prefix on a second interface can cut off a network that nobody touched."
+spoilers = ["rp_filter", "reverse path", "netmask", "subnet mask", "/16", "prefix", "eth1", "asymmetric", "overlap", "wrong route", "return path"]

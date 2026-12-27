@@ -140,6 +140,142 @@ TcpExtListenOverflows           0                  0.0
 TcpExtListenDrops               0                  0.0
 '''
 
+[[evidence]]
+id = "inventory-health"
+title = "Restarts, CPU and memory of the inventory service"
+command = "for i in 1 2 3 4 5 6; do ssh inventory-$i 'hostname; systemctl show inventory -p NRestarts,ActiveEnterTimestamp; ps -o %cpu,rss,nlwp -C inventory'; done"
+asks = ["is the inventory service restarting", "did inventory crash", "inventory uptime", "client cpu", "client memory", "is the client overloaded", "is the inventory service healthy"]
+role = "red_herring"
+note = "All six instances have been up since the last deploy fifteen days ago, with no restarts and hardly any load. A restarting client would drop connections too, but this one doesn't restart."
+output = '''
+inventory-1
+NRestarts=0
+ActiveEnterTimestamp=Wed 2025-06-04 13:02:11 UTC
+%CPU   RSS NLWP
+ 3.1 142880   19
+inventory-2
+NRestarts=0
+ActiveEnterTimestamp=Wed 2025-06-04 13:03:40 UTC
+%CPU   RSS NLWP
+ 3.0 139204   19
+inventory-3
+NRestarts=0
+ActiveEnterTimestamp=Wed 2025-06-04 13:05:08 UTC
+%CPU   RSS NLWP
+ 3.2 144016   20
+(inventory-4 to 6: the same, NRestarts=0, up since 13:06 to 13:10 that day)
+'''
+
+[[evidence]]
+id = "both-ends"
+title = "One failed connection, seen from both ends"
+command = "tcpdump -nn -i eth0 'port 7400 and tcp[tcpflags] & tcp-rst != 0'   # on inventory-3 and pricing-7 at once, then ss on pricing-7"
+asks = ["resets seen from each side", "capture on the server", "tcpdump on the pricing instance", "does the server send the reset", "what does the server think of the connection"]
+role = "key"
+note = "The client receives resets that pricing-7 never sent. Five minutes later pricing-7 still lists the connection as open. Something between the two spoke in its name."
+output = '''
+== inventory-3 (10.2.4.18), 02:10 to 02:20
+02:14:51.302540 IP 10.2.9.40.7400 > 10.2.4.18.41822: Flags [R], seq 9020, win 0, length 0
+02:14:51.303017 IP 10.2.9.40.7400 > 10.2.4.18.41830: Flags [R], seq 15716, win 0, length 0
+2 packets captured
+
+== pricing-7 (10.2.8.17), 02:10 to 02:20
+0 packets captured
+
+== pricing-7 at 02:20: ss -tn 'dport = :41822'
+State  Recv-Q  Send-Q    Local Address:Port      Peer Address:Port
+ESTAB  0       0             10.2.8.17:7400         10.2.4.18:41822
+'''
+
+[[evidence]]
+id = "reset-metrics"
+title = "Reset counters on the load balancer"
+command = "for m in TCP_Client_Reset_Count TCP_Target_Reset_Count TCP_ELB_Reset_Count; do echo \"$m $(aws cloudwatch get-metric-statistics --namespace AWS/NetworkELB --metric-name $m --dimensions Name=LoadBalancer,Value=$PRICING_LB --start-time 2025-06-19T02:00:00Z --end-time 2025-06-19T03:00:00Z --period 3600 --statistics Sum --query 'Datapoints[0].Sum' --output text)\"; done"
+asks = ["cloudwatch metrics", "nlb metrics", "load balancer metrics", "reset count", "who resets the connections"]
+role = "key"
+note = "AWS counts resets by who sent them. Clients sent none, pricing instances sent none, and the load balancer sent all of them. The number covers all six inventory instances."
+output = '''
+TCP_Client_Reset_Count 0.0
+TCP_Target_Reset_Count 0.0
+TCP_ELB_Reset_Count 61.0
+'''
+
+[[evidence]]
+id = "quiet-time"
+title = "All calls since Tuesday, successful and failed"
+command = "pricing_calls_total on inventory-3 since Tuesday 10 June, by seconds since the connection's previous call"
+asks = ["how long were connections idle before failing", "idle time of failing connections", "do old connections fail", "is there a pattern in the failures", "connection age"]
+role = "key"
+note = "A sharp edge, not a slope. Up to 350 seconds nothing fails. Beyond it everything fails. That is a timer somewhere, not a flaky network. The 318 resets match the kernel's own counter."
+output = '''
+UNUSED FOR       CALLS     RESETS
+0-10s            9482113   0
+10-60s           211407    0
+60-300s          38216     0
+300-350s         1904      0
+350-600s         203       203
+600-1800s        115       115
+'''
+
+[[evidence]]
+id = "by-hour"
+title = "Resets by time of day"
+command = "resets and average call rate on inventory-3 since Tuesday 10 June, by time of day (UTC)"
+asks = ["when does it happen", "does it correlate with traffic", "errors over time", "errors per hour", "is it load related"]
+role = "supporting"
+note = "The opposite of an overload: the fewer calls, the more resets. At peak every connection is reused within seconds."
+output = '''
+HOURS    CALLS/S   RESETS
+00-03    0.9       104
+03-06    0.6       121
+06-09    5.0       47
+09-12    16.0      6
+12-15    22.0      3
+15-18    24.0      2
+18-21    23.0      4
+21-24    8.6       31
+'''
+
+[[evidence]]
+id = "direct"
+title = "The same test with and without the load balancer"
+command = "pricing-probe --addr <address> --pause <time>   # opens one connection, calls, waits, calls again"
+asks = ["bypass the load balancer", "connect directly to an instance", "test without the load balancer", "can you reproduce it", "reproduce the reset"]
+role = "key"
+note = "Reproduced on demand. It takes both ingredients: a pause of more than 350 seconds and the load balancer in the path."
+output = '''
+10.2.8.17:7400 (pricing-7, direct)     pause 10m   call 1 ok 1.8ms   call 2 ok 1.9ms
+pricing.internal:7400 (10.2.9.40)      pause 5m    call 1 ok 2.1ms   call 2 ok 2.0ms
+pricing.internal:7400 (10.2.9.40)      pause 10m   call 1 ok 2.1ms   call 2 failed: read tcp 10.2.4.18:43116->10.2.9.40:7400: connection reset by peer
+'''
+
+[[evidence]]
+id = "changes"
+title = "Infrastructure change on the day it started"
+command = "git -C infra log -p -1 -- dns/pricing.tf"
+asks = ["what changed", "recent changes", "what happened on tuesday", "git log", "migration details", "dns change"]
+role = "supporting"
+note = "Only the path changed. Neither service was touched, and nobody checked the clients' connection settings against the new hop."
+output = '''
+commit c41d9ae
+Author: platform-team
+Date:   Tue Jun 10 05:28:16 2025 +0000
+
+    pricing: put an NLB in front, so instances can be replaced without telling clients
+
+ resource "aws_route53_record" "pricing" {
+   name    = "pricing.internal"
+   type    = "A"
+-  ttl     = 60
+-  records = local.pricing_instance_ips # 12 addresses
++  alias {
++    name                   = aws_lb.pricing.dns_name
++    zone_id                = aws_lb.pricing.zone_id
++    evaluate_target_health = true
++  }
+ }
+'''
+
 [truth]
 root_cause = "The network load balancer drops TCP flows after 350 seconds idle, while the inventory client keeps idle pooled connections for 30 minutes with TCP keepalive off. When the pool reuses a connection the load balancer has already forgotten, the load balancer answers with a reset."
 chain = [
