@@ -1,0 +1,8 @@
+{
+  "name": "heisenbug",
+  "description": "Practise debugging realistic production incidents in chat",
+  "owner": { "name": "spy16" },
+  "plugins": [
+    { "name": "heisenbug", "source": "./", "description": "A production incident to debug, played and graded in chat" }
+  ]
+}

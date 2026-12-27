@@ -1,0 +1,7 @@
+{
+  "name": "heisenbug",
+  "description": "Practise debugging realistic production incidents in chat",
+  "author": { "name": "spy16", "url": "https://github.com/spy16" },
+  "homepage": "https://heisenbug.spy16.in",
+  "repository": "https://github.com/spy16/heisenbug"
+}
