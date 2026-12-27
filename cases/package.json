@@ -1,0 +1,12 @@
+{
+  "name": "heisenbug-cases",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node build.mjs --check",
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "smol-toml": "^1.4.2"
+  }
+}

@@ -1,0 +1,311 @@
+id = "every-deploy-drops-orders"
+title = "Every deploy costs us hundreds of orders, and no pod ever fails"
+category = "containers"
+difficulty = "medium"
+tags = ["kubernetes", "containers", "deployments", "network", "golang"]
+hints = [
+  "The errors come in ten short bursts, one for each pod that is replaced. Decide whether the new pod or the old one is failing.",
+  "Put three clocks next to each other: when the old pod is told to stop, when it closes its port, and when callers stop being sent to it.",
+  "Stopping the pod and taking it out of the routing start at the same moment, and nothing makes one wait for the other.",
+]
+
+[ticket]
+from = "Marek, shipping team"
+body = "Every time we deploy our quotes service, storefront logs a few hundred failed calls. Between deploys there are none. The rollout replaces one pod at a time, never drops below ten ready pods, and quotes itself logs no errors at all. This is supposed to be a zero-downtime deploy. What are we missing?"
+
+[impact]
+summary = "Shoppers can't get a shipping price during a deploy, and most of them leave. The team deploys several times a day."
+sla_minutes = 30
+metrics = [
+  { label = "Checkouts lost to deploys today", start = 1465, per_minute = 6.1 },
+  { label = "Lost sales today", prefix = "$", start = 70320, per_minute = 293 },
+]
+beats = [
+  { minute = 5, from = "Release manager", text = "Another fix for quotes is merged and wants to go out in 20 minutes. Do I hold it?" },
+  { minute = 13, from = "Head of e-commerce", text = "From now on we only deploy at three in the morning. Problem solved, no?" },
+  { minute = 22, from = "Marek, shipping team", text = "I could double the number of pods, so that each one matters less. Worth a try?" },
+]
+
+[client]
+persona = "a careful team lead who has checked the rollout settings twice and is a little proud of them"
+environment = "Kubernetes 1.33, 14 nodes, namespace shop. quotes is a Go service with 10 pods. storefront (PHP) calls it through a normal ClusterIP Service, about 1200 times a second, and opens a new connection for every call."
+knows = [
+  "The errors only happen while quotes is being deployed. The rest of the day the error rate is zero.",
+  "A deploy takes about a minute and a half and costs roughly 500 failed calls. You have deployed three times today, the last time at 14:02.",
+  "A new pod gets traffic only after its readiness check passes, and an old pod is removed only after that. You tested this.",
+  "It wasn't always like this. You first noticed it about two weeks ago.",
+  "About two weeks ago version 3.40 was a clean-up release: dead code removed, a tidier main function, and old pods now go away in a couple of seconds instead of hanging around.",
+  "A failed call is not retried. The shopper sees 'shipping unavailable' at checkout.",
+]
+
+[[evidence]]
+id = "client-log"
+title = "storefront errors during the deploy"
+command = "kubectl logs -n shop -l app=storefront --tail=-1 --since-time=2025-10-08T14:02:26Z | grep quotes | sort | head -6"
+asks = ["storefront logs", "client logs", "exact error", "what does the caller see", "error message"]
+role = "supporting"
+note = "The connection itself fails, after about a millisecond. That is not a timeout or an overloaded service. Something at that address answered no right away."
+output = '''
+14:02:26.214 ERROR shipping quote failed: cURL error 7: Failed to connect to quotes port 80 after 1 ms: Couldn't connect to server (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for http://quotes/v1/quote
+14:02:26.219 ERROR shipping quote failed: cURL error 7: Failed to connect to quotes port 80 after 0 ms: Couldn't connect to server (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for http://quotes/v1/quote
+14:02:26.231 ERROR shipping quote failed: cURL error 7: Failed to connect to quotes port 80 after 1 ms: Couldn't connect to server (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for http://quotes/v1/quote
+14:02:26.238 ERROR shipping quote failed: cURL error 7: Failed to connect to quotes port 80 after 1 ms: Couldn't connect to server (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for http://quotes/v1/quote
+14:02:26.240 ERROR shipping quote failed: cURL error 7: Failed to connect to quotes port 80 after 0 ms: Couldn't connect to server (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for http://quotes/v1/quote
+14:02:26.252 ERROR shipping quote failed: cURL error 7: Failed to connect to quotes port 80 after 1 ms: Couldn't connect to server (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for http://quotes/v1/quote
+'''
+
+[[evidence]]
+id = "error-timeline"
+title = "Failed calls per second during the deploy"
+command = "kubectl logs -n shop -l app=storefront --tail=-1 --since-time=2025-10-08T14:01:50Z | grep 'cURL error 7' | cut -c1-8 | sort | uniq -c"
+asks = ["error rate over time", "errors per second", "when do the errors happen", "graph of the errors", "how many errors"]
+role = "key"
+note = "Ten bursts, about nine seconds apart, for ten replaced pods. Each lasts well under a second and costs about 50 calls. There are 488 in total, which is 1200 calls a second times 0.4 seconds, so the number of pods makes no difference."
+output = '''
+     27 14:01:59
+     18 14:02:00
+     29 14:02:08
+     10 14:02:09
+     42 14:02:17
+     51 14:02:26
+     51 14:02:35
+     43 14:02:44
+     50 14:02:53
+      1 14:02:54
+     43 14:03:02
+     53 14:03:11
+     10 14:03:12
+     60 14:03:20
+'''
+
+[[evidence]]
+id = "old-pod-log"
+title = "Last lines of a pod that was replaced"
+command = "logcli query --from=2025-10-08T14:02:00Z --to=2025-10-08T14:03:00Z '{pod=\"quotes-5f7c9d8b6d-w8k4t\"}' --output=raw --forward"
+asks = ["quotes logs", "server logs", "logs of the old pod", "what does the pod do when it stops", "is it crashing"]
+role = "key"
+note = "It closes its port in the same millisecond it is told to stop. It then finishes its open requests cleanly, so it has nothing to complain about. New connections in the next half second are refused, and only the caller sees that."
+output = '''
+14:02:26.198 INFO  signal received: terminated
+14:02:26.198 INFO  http server stopped accepting connections
+14:02:26.391 INFO  in-flight requests finished count=14
+14:02:28.402 INFO  final metrics pushed
+14:02:28.402 INFO  exit code=0 uptime=2h27m
+'''
+
+[[evidence]]
+id = "capture"
+title = "Packets arriving at the replaced pod"
+command = "ssh worker-4 \"tcpdump -nn -i cali91c2f6d0a3e 'tcp port 8080 and tcp[tcpflags] & (tcp-syn|tcp-rst) != 0'\" # interface of quotes-5f7c9d8b6d-w8k4t"
+asks = ["tcpdump", "packet capture", "who refuses the connection", "which pod do the failed calls go to", "wireshark"]
+role = "key"
+note = "10.244.7.31 is the old pod. After it closed its port at 26.198, storefront pods on several nodes keep sending it new connections, and its kernel answers each with a reset. The last one comes at 26.839."
+output = '''
+14:02:26.187340 IP 10.244.2.9.51512 > 10.244.7.31.8080: Flags [S], seq 2817340113, win 64860, options [mss 1410,sackOK,TS val 301182731 ecr 0,nop,wscale 7], length 0
+14:02:26.187362 IP 10.244.7.31.8080 > 10.244.2.9.51512: Flags [S.], seq 981220417, ack 2817340114, win 64308, options [mss 1410,sackOK,TS val 902114420 ecr 301182731,nop,wscale 7], length 0
+14:02:26.213902 IP 10.244.2.9.51530 > 10.244.7.31.8080: Flags [S], seq 3110482212, win 64860, options [mss 1410,sackOK,TS val 301182758 ecr 0,nop,wscale 7], length 0
+14:02:26.213921 IP 10.244.7.31.8080 > 10.244.2.9.51530: Flags [R.], seq 0, ack 3110482213, win 0, length 0
+14:02:26.218774 IP 10.244.11.40.38204 > 10.244.7.31.8080: Flags [S], seq 440918265, win 64860, options [mss 1410,sackOK,TS val 77120934 ecr 0,nop,wscale 7], length 0
+14:02:26.218790 IP 10.244.7.31.8080 > 10.244.11.40.38204: Flags [R.], seq 0, ack 440918266, win 0, length 0
+...
+14:02:26.838655 IP 10.244.5.62.60418 > 10.244.7.31.8080: Flags [S], seq 1902277340, win 64860, options [mss 1410,sackOK,TS val 518840027 ecr 0,nop,wscale 7], length 0
+14:02:26.838671 IP 10.244.7.31.8080 > 10.244.5.62.60418: Flags [R.], seq 0, ack 1902277341, win 0, length 0
+'''
+
+[[evidence]]
+id = "pod-spec"
+title = "Pod settings that matter at start and stop"
+command = "kubectl get deploy quotes -n shop -o json | jq '.spec.template.spec | {terminationGracePeriodSeconds, lifecycle: .containers[0].lifecycle, readinessProbe: .containers[0].readinessProbe}'"
+asks = ["deployment yaml", "preStop hook", "termination grace period", "readiness probe", "lifecycle hooks", "pod spec"]
+role = "key"
+note = "There is no preStop hook, so SIGTERM arrives immediately. The 30 second grace period is only an upper limit. It doesn't make a pod wait, and this one needs little more than two seconds of it."
+output = '''
+{
+  "terminationGracePeriodSeconds": 30,
+  "lifecycle": null,
+  "readinessProbe": {
+    "failureThreshold": 3,
+    "httpGet": {
+      "path": "/ready",
+      "port": 8080,
+      "scheme": "HTTP"
+    },
+    "initialDelaySeconds": 5,
+    "periodSeconds": 5,
+    "successThreshold": 1,
+    "timeoutSeconds": 1
+  }
+}
+'''
+
+[[evidence]]
+id = "membership"
+title = "State of the replaced pod as the cluster records it"
+command = "kubectl get endpointslices -n shop -l kubernetes.io/service-name=quotes -w -o json | jq --unbuffered -r '.endpoints[]? | select(.addresses[0] == \"10.244.7.31\") | .conditions | to_entries | map(\"\\(.key)=\\(.value)\") | join(\" \")' | ts '%H:%M:%.S' | uniq -f 1"
+asks = ["endpoints", "endpointslices", "when is the pod removed from the service", "is the old pod still in the service"]
+role = "supporting"
+note = "The API marks the pod as going away at 26.171, 27 milliseconds before the process gets its signal. Both follow from the same delete and run in parallel. Kubernetes did its part, but the nodes still have to hear about it."
+output = '''
+11:35:12.604118 ready=false serving=false terminating=false
+11:35:19.871550 ready=true serving=true terminating=false
+14:02:26.171304 ready=false serving=true terminating=true
+'''
+
+[[evidence]]
+id = "routing"
+title = "How fast a storefront node applies Service changes"
+command = "ssh worker-2 curl -s localhost:10249/metrics | grep kubeproxy_network_programming_duration_seconds | egrep 'le=\"(0.25|0.5|1|2|3|\\+Inf)\"|_sum|_count'"
+asks = ["kube-proxy", "iptables update delay", "how long until traffic stops", "kube-proxy metrics", "service routing"]
+role = "key"
+note = "From a change in the cluster to new rules on this node takes 0.42 seconds on average, and sometimes over one. That is normal. Each of the 14 nodes does this on its own, and until it is done, a tenth of its new connections still go to the old pod."
+output = '''
+kubeproxy_network_programming_duration_seconds_bucket{le="0.25"} 1102
+kubeproxy_network_programming_duration_seconds_bucket{le="0.5"} 8420
+kubeproxy_network_programming_duration_seconds_bucket{le="1"} 11873
+kubeproxy_network_programming_duration_seconds_bucket{le="2"} 12010
+kubeproxy_network_programming_duration_seconds_bucket{le="3"} 12014
+kubeproxy_network_programming_duration_seconds_bucket{le="+Inf"} 12014
+kubeproxy_network_programming_duration_seconds_sum 5087.9
+kubeproxy_network_programming_duration_seconds_count 12014
+'''
+
+[[evidence]]
+id = "main-go"
+title = "The main function of quotes"
+command = "git show v3.44.6:services/quotes/main.go | tail -16"
+asks = ["source code", "main.go", "signal handling", "how does it shut down", "graceful shutdown"]
+role = "supporting"
+note = "Textbook graceful shutdown. It protects requests that are already open. It does nothing for connections that are still on their way, because the first step closes the port."
+output = '''
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
+	go srv.ListenAndServe()
+
+	<-ctx.Done()
+	log.Info("signal received: terminated")
+
+	log.Info("http server stopped accepting connections")
+	srv.Shutdown(context.Background()) // finish what is in flight
+	log.Info("in-flight requests finished", "count", inflight.Drained())
+
+	stats.PushFinal() // the last metrics window takes about 2 s
+	log.Info("final metrics pushed")
+	log.Info("exit", "code", 0, "uptime", uptime())
+}
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent feature releases of quotes"
+command = "git log --date=short --format='%h  %ad  %s' -- services/quotes | grep '\\.0: ' | head -6"
+asks = ["what changed", "recent changes", "git log", "release history", "what was in version 3.40"]
+role = "supporting"
+note = "The sleep that 3.40 removed looked pointless and was the only thing hiding this. The old pod used to keep serving for ten seconds, long after every node had stopped sending to it."
+output = '''
+a90c7f3  2025-10-07  3.44.0: surcharge table per carrier
+5be8814  2025-10-03  3.43.0: cache carrier zones
+18f2d6a  2025-10-01  3.42.0: add pickup points
+d07b3e9  2025-09-29  3.41.0: new carrier for islands
+7e2a91c  2025-09-24  3.40.0: clean-up, tidy main.go, drop the unexplained 10 s sleep on exit
+c3f0b58  2025-09-22  3.39.0: quote in the shopper's currency
+'''
+
+[[evidence]]
+id = "rollout"
+title = "Rollout strategy"
+command = "kubectl get deploy quotes -n shop -o json | jq '{replicas: .spec.replicas, strategy: .spec.strategy}'"
+asks = ["rollout strategy", "maxUnavailable", "maxSurge", "rolling update settings", "do we lose capacity"]
+role = "red_herring"
+note = "As safe as it gets. A new pod must be ready before an old one goes, so capacity never drops. It has no influence on how an old pod leaves."
+output = '''
+{
+  "replicas": 10,
+  "strategy": {
+    "rollingUpdate": {
+      "maxSurge": 1,
+      "maxUnavailable": 0
+    },
+    "type": "RollingUpdate"
+  }
+}
+'''
+
+[[evidence]]
+id = "new-pod"
+title = "First lines of a new pod"
+command = "kubectl logs -n shop quotes-7c6b9d5f84-hx2mv | head -6"
+asks = ["logs of the new pod", "is the new pod ready too early", "startup logs", "first request on the new pod"]
+role = "red_herring"
+note = "A new pod that claims to be ready too early would cause the same error, so it was worth checking. This one listens more than four seconds before it reports ready, and its first requests succeed."
+output = '''
+14:02:19.940 INFO  starting quotes version=3.44.6
+14:02:21.310 INFO  carrier zones loaded count=412
+14:02:21.312 INFO  http server listening addr=:8080
+14:02:25.946 INFO  first readiness check ok
+14:02:26.241 INFO  GET /v1/quote status=200 duration=96ms
+14:02:26.249 INFO  GET /v1/quote status=200 duration=88ms
+'''
+
+[[evidence]]
+id = "pods"
+title = "Pod status after the deploy"
+command = "kubectl get pods -n shop -l app=quotes"
+asks = ["kubectl get pods", "restarts", "are pods crashing", "pod status", "crashloop"]
+role = "red_herring"
+note = "Ten healthy pods that never restarted, started about nine seconds apart. Looking at pods afterwards shows nothing, because the ones that refused connections are gone."
+output = '''
+NAME                      READY   STATUS    RESTARTS   AGE
+quotes-7c6b9d5f84-2vqnd   1/1     Running   0          8m28s
+quotes-7c6b9d5f84-6jz8k   1/1     Running   0          8m19s
+quotes-7c6b9d5f84-9tprc   1/1     Running   0          7m16s
+quotes-7c6b9d5f84-bl4xw   1/1     Running   0          8m10s
+quotes-7c6b9d5f84-dk7gs   1/1     Running   0          7m43s
+quotes-7c6b9d5f84-hx2mv   1/1     Running   0          8m1s
+quotes-7c6b9d5f84-n5wfj   1/1     Running   0          7m52s
+quotes-7c6b9d5f84-qc9tz   1/1     Running   0          7m34s
+quotes-7c6b9d5f84-r8mhb   1/1     Running   0          7m25s
+quotes-7c6b9d5f84-zv6lp   1/1     Running   0          7m7s
+'''
+
+[[evidence]]
+id = "resources"
+title = "CPU and memory of the quotes pods"
+command = "kubectl top pods -n shop -l app=quotes"
+asks = ["cpu usage", "memory usage", "is it overloaded", "kubectl top", "cpu limits"]
+role = "red_herring"
+note = "Quiet and even. Each pod uses about a fifth of a core, so overload is not the reason."
+output = '''
+NAME                      CPU(cores)   MEMORY(bytes)
+quotes-7c6b9d5f84-2vqnd   214m         88Mi
+quotes-7c6b9d5f84-6jz8k   209m         86Mi
+quotes-7c6b9d5f84-9tprc   221m         91Mi
+quotes-7c6b9d5f84-bl4xw   211m         87Mi
+quotes-7c6b9d5f84-dk7gs   217m         90Mi
+quotes-7c6b9d5f84-hx2mv   208m         85Mi
+quotes-7c6b9d5f84-n5wfj   219m         89Mi
+quotes-7c6b9d5f84-qc9tz   212m         88Mi
+quotes-7c6b9d5f84-r8mhb   216m         90Mi
+quotes-7c6b9d5f84-zv6lp   210m         84Mi
+'''
+
+[truth]
+root_cause = "When a pod is deleted, Kubernetes sends it SIGTERM and removes it from the Service at the same time. quotes closes its port at once, but each node needs a few tenths of a second to update its routing. Until then storefront is still sent to the old pod, which refuses the connection. A 10 second sleep before stopping used to cover this gap, and release 3.40 removed it."
+chain = [
+  "The rollout deletes an old pod. SIGTERM to the process and the update of the Service's endpoints start in parallel.",
+  "quotes closes its listening port in the same millisecond, finishes its open requests and exits without an error.",
+  "kube-proxy on every node applies the new endpoints 0.2 to 0.7 seconds later. Until then, one in ten new connections from that node still goes to the old pod and gets a reset.",
+  "This happens once for each of the ten pods, with about 50 failed calls each time, so nearly 500 for each deploy.",
+]
+fixes = [
+  "Keep the old pod serving for a few seconds after it is told to stop. A preStop hook with a sleep of 5 seconds does it without touching the code, and SIGTERM then comes after the routing has caught up.",
+  "Or put the sleep back into main.go before srv.Shutdown, this time with a comment. Keep the sum of sleep and draining below terminationGracePeriodSeconds.",
+  "As a safety net, let storefront retry once when the connection is refused. That is safe, because the request was never sent.",
+]
+bad_fixes = [
+  { fix = "Run more quotes pods", why = "each burst gets smaller, but there are more bursts. The total depends only on call rate and routing delay" },
+  { fix = "Raise terminationGracePeriodSeconds", why = "it is a deadline and not a delay. quotes would still close its port at once" },
+  { fix = "Deploy only at night", why = "it hides the gap. Pods are also replaced by scaling, node maintenance and evictions at any hour" },
+]
+lesson = "Kubernetes tells a pod to stop and tells everyone else to stop calling it at the same time. A pod has to keep answering for a few seconds after SIGTERM."
+spoilers = ["sigterm", "prestop", "endpoint", "kube-proxy", "graceful", "shutdown", "shut down", "shuts down", "refused", "terminat", "iptables", "sleep"]

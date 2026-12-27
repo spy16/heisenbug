@@ -1,0 +1,324 @@
+id = "autoscaler-does-nothing"
+title = "Customers are queuing and the autoscaler sees no reason to act"
+category = "containers"
+difficulty = "medium"
+tags = ["kubernetes", "containers", "autoscaling", "nodejs", "cpu"]
+hints = [
+  "The autoscaler isn't broken. It reads a number and compares it with its target. Find out how that number is made.",
+  "It works with a percentage. You know what the pods use, so ask what that is divided by.",
+  "There are two containers in each pod. Look at what each one uses and what each one reserves.",
+]
+
+[ticket]
+from = "Yuki, ticketing"
+body = "Tickets for the autumn tour went on sale at ten and our seat map is on its knees. Pages take eight seconds or never load. We have an autoscaler that may go up to 40 pods, and it just sits there at six. Last Thursday, same time and same kind of sale, it scaled up without anybody touching it."
+
+[impact]
+summary = "Fans can't pick seats in the biggest sale of the season. The promoter is watching the numbers live."
+sla_minutes = 20
+metrics = [
+  { label = "Fans in the waiting room", start = 21400, per_minute = 640 },
+  { label = "Carts that timed out", start = 3150, per_minute = 210 },
+]
+beats = [
+  { minute = 4, from = "Yuki, ticketing", text = "Still six pods. I'm staring at it. It isn't even trying." },
+  { minute = 10, from = "Tour promoter", text = "People are posting screenshots of the spinner. When does this end?" },
+  { minute = 16, from = "Platform on-call", text = "I could give the seat map pods twice the CPU. Shall I just do that?" },
+]
+
+[client]
+persona = "a quick, direct engineering lead who knows the application very well and treats the autoscaler as a black box"
+environment = "Kubernetes 1.32, namespace booking. seatmap is a Node.js 22 service, one process per pod, with an autoscaler from 6 to 40 pods. Like all services here it is part of the company's service mesh. metrics-server is installed."
+knows = [
+  "The autoscaler is meant to keep CPU at 70 percent. You haven't changed that setting since March.",
+  "Last Thursday's sale went up to 19 pods by itself and nobody noticed anything.",
+  "At 10:02 you scaled to 20 pods by hand. The site was fast for about five minutes, then the extra pods were taken away again.",
+  "The last seatmap release was two weeks ago.",
+  "On Monday evening the platform team did a routine upgrade of the service mesh. Your pods were restarted once for it, and nothing broke.",
+  "One pod manages about 150 seat maps a second at the very most. You load-tested that.",
+  "Demand is close to 2000 seat maps a second right now, about the same as last Thursday.",
+]
+
+[[evidence]]
+id = "hpa"
+title = "What the autoscaler reports"
+command = "kubectl describe hpa seatmap -n booking"
+asks = ["describe hpa", "kubectl get hpa", "why doesn't it scale", "autoscaler status", "autoscaler events"]
+role = "key"
+note = "The autoscaler works and has a valid number. It sees 36 percent, wants fewer pods, and is held at the minimum of 6. In absolute terms 36 percent is 1080m, so 100 percent would be 3000m. That is far more than a Node.js process can use."
+output = '''
+Name:                                                  seatmap
+Namespace:                                             booking
+Labels:                                                app=seatmap
+Annotations:                                           <none>
+CreationTimestamp:                                     Tue, 04 Mar 2025 09:12:40 +0000
+Reference:                                             Deployment/seatmap
+Metrics:                                               ( current / target )
+  resource cpu on pods  (as a percentage of request):  36% (1080m) / 70%
+Min replicas:                                          6
+Max replicas:                                          40
+Deployment pods:                                       6 current / 6 desired
+Conditions:
+  Type            Status  Reason            Message
+  ----            ------  ------            -------
+  AbleToScale     True    ReadyForNewScale  recommended size matches current size
+  ScalingActive   True    ValidMetricFound  the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)
+  ScalingLimited  True    TooFewReplicas    the desired replica count is less than the minimum replica count
+Events:
+  Type    Reason             Age   From                       Message
+  ----    ------             ----  ----                       -------
+  Normal  SuccessfulRescale  16m   horizontal-pod-autoscaler  New size: 7; reason: All metrics below target
+  Normal  SuccessfulRescale  11m   horizontal-pod-autoscaler  New size: 6; reason: All metrics below target
+'''
+
+[[evidence]]
+id = "top-pods"
+title = "CPU and memory per pod"
+command = "kubectl top pods -n booking -l app=seatmap"
+asks = ["kubectl top pods", "cpu usage", "memory usage", "are the pods busy"]
+role = "supporting"
+note = "Every pod uses a little over one core, evenly. The average is 1080m, exactly what the autoscaler reports, so its measurement is right."
+output = '''
+NAME                       CPU(cores)   MEMORY(bytes)
+seatmap-66d8f7b9c4-2lqxw   1094m        471Mi
+seatmap-66d8f7b9c4-5rkzn   1071m        468Mi
+seatmap-66d8f7b9c4-8tj4c   1088m        475Mi
+seatmap-66d8f7b9c4-fmb2v   1066m        463Mi
+seatmap-66d8f7b9c4-q9xhd   1079m        470Mi
+seatmap-66d8f7b9c4-wz7sp   1082m        466Mi
+'''
+
+[[evidence]]
+id = "top-containers"
+title = "CPU and memory, container by container"
+command = "kubectl top pods -n booking -l app=seatmap --containers"
+asks = ["cpu per container", "kubectl top containers", "which container uses the cpu", "sidecar cpu"]
+role = "key"
+note = "seatmap is at one full core, which is all a Node.js process can use for its own code. istio-proxy uses less than a tenth of a core."
+output = '''
+POD                        NAME          CPU(cores)   MEMORY(bytes)
+seatmap-66d8f7b9c4-2lqxw   istio-proxy   96m          62Mi
+seatmap-66d8f7b9c4-2lqxw   seatmap       998m         409Mi
+seatmap-66d8f7b9c4-5rkzn   istio-proxy   92m          61Mi
+seatmap-66d8f7b9c4-5rkzn   seatmap       979m         407Mi
+seatmap-66d8f7b9c4-8tj4c   istio-proxy   97m          63Mi
+seatmap-66d8f7b9c4-8tj4c   seatmap       991m         412Mi
+seatmap-66d8f7b9c4-fmb2v   istio-proxy   93m          61Mi
+seatmap-66d8f7b9c4-fmb2v   seatmap       973m         402Mi
+seatmap-66d8f7b9c4-q9xhd   istio-proxy   94m          62Mi
+seatmap-66d8f7b9c4-q9xhd   seatmap       985m         408Mi
+seatmap-66d8f7b9c4-wz7sp   istio-proxy   94m          61Mi
+seatmap-66d8f7b9c4-wz7sp   seatmap       988m         405Mi
+'''
+
+[[evidence]]
+id = "pod-resources"
+title = "Resource settings in the pod"
+command = "kubectl get pod seatmap-66d8f7b9c4-2lqxw -n booking -o json | jq '.spec.containers[] | {name, resources}'"
+asks = ["cpu requests", "resource requests and limits", "pod spec", "what does the pod reserve", "resources of the containers", "pod yaml"]
+role = "key"
+note = "seatmap reserves 1 core and istio-proxy reserves 2, so a pod reserves 3. The autoscaler divides the usage of both containers by that sum. Even a pod that is completely stuck shows about 36 percent and can never reach 70."
+output = '''
+{
+  "name": "seatmap",
+  "resources": {
+    "requests": {
+      "cpu": "1",
+      "memory": "512Mi"
+    }
+  }
+}
+{
+  "name": "istio-proxy",
+  "resources": {
+    "limits": {
+      "cpu": "2",
+      "memory": "1Gi"
+    },
+    "requests": {
+      "cpu": "2",
+      "memory": "1Gi"
+    }
+  }
+}
+'''
+
+[[evidence]]
+id = "hpa-spec"
+title = "Autoscaler settings"
+command = "kubectl get hpa seatmap -n booking -o json | jq .spec"
+asks = ["hpa yaml", "autoscaler config", "scaling target", "min and max replicas", "what metric does it use"]
+role = "supporting"
+note = "Type Resource with averageUtilization means a percentage of what the whole pod reserves, all containers included. The settings are the same as in March. What they are measured against is not."
+output = '''
+{
+  "maxReplicas": 40,
+  "metrics": [
+    {
+      "resource": {
+        "name": "cpu",
+        "target": {
+          "averageUtilization": 70,
+          "type": "Utilization"
+        }
+      },
+      "type": "Resource"
+    }
+  ],
+  "minReplicas": 6,
+  "scaleTargetRef": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "name": "seatmap"
+  }
+}
+'''
+
+[[evidence]]
+id = "client-view"
+title = "Loading a seat map from outside"
+command = "for i in 1 2 3 4 5 6; do curl -s -o /dev/null -w '%{http_code} %{time_total}s\\n' https://tickets.example/v1/events/88213/seatmap; done"
+asks = ["what do customers see", "response time", "error codes", "curl the site", "http errors"]
+role = "supporting"
+note = "Slow answers and timeouts at ten seconds. This is what a queue in front of too few workers looks like."
+output = '''
+200 8.214402s
+504 10.002117s
+200 7.690833s
+200 9.127540s
+504 10.001964s
+200 8.402291s
+'''
+
+[[evidence]]
+id = "app-log"
+title = "seatmap log"
+command = "kubectl logs -n booking seatmap-66d8f7b9c4-2lqxw -c seatmap --tail=5"
+asks = ["application logs", "seatmap logs", "is the database slow", "errors in the log", "slow requests"]
+role = "supporting"
+note = "Requests spend their time waiting for their turn. The database answers in milliseconds, so adding pods would help."
+output = '''
+10:23:51 WARN  slow request path=/v1/events/88213/seatmap total=8197ms queued=8179ms db=5ms render=6ms
+10:23:51 WARN  slow request path=/v1/events/88213/seatmap total=8204ms queued=8185ms db=6ms render=6ms
+10:23:52 WARN  event loop lag p50=41ms p99=188ms queue=1231
+10:23:52 WARN  slow request path=/v1/events/88214/seatmap total=8211ms queued=8193ms db=5ms render=7ms
+10:23:53 WARN  request aborted by gateway after 10000ms path=/v1/events/88213/seatmap
+'''
+
+[[evidence]]
+id = "threads"
+title = "Threads inside one seatmap process"
+command = "kubectl exec -n booking seatmap-66d8f7b9c4-2lqxw -c seatmap -- top -H -b -n 1 | tail -n +7 | head -5"
+asks = ["top in the pod", "cpu per thread", "is node single threaded", "event loop", "can it use more cpu"]
+role = "supporting"
+note = "One thread does all the work and has no more to give. More CPU for the same pod changes nothing. Only more pods help."
+output = '''
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+      1 node      20   0 1270180 418816  51204 R  96.7   0.6   1412:55 node
+      9 node      20   0 1270180 418816  51204 S   0.7   0.6   3:12.40 node
+     10 node      20   0 1270180 418816  51204 S   0.7   0.6   3:11.87 node
+     11 node      20   0 1270180 418816  51204 S   0.3   0.6   3:12.02 node
+'''
+
+[[evidence]]
+id = "history"
+title = "Autoscaler history for the past ten days"
+command = "Grafana: seatmap autoscaling, daily peak (table view)"
+asks = ["replica history", "autoscaler graph", "when did it stop scaling", "compare with last week", "traffic", "requests per second"]
+role = "supporting"
+note = "Something changed between 3 and 8 July. On 1 July, 640 requests a second showed as 72 percent. On 8 July, 655 showed as 27 percent. The work per pod is the same and only the percentage shrank."
+output = '''
+Day          Peak demand (req/s)   Pods at peak   CPU % the autoscaler saw
+Tue 1 Jul                    640              6                        72%
+Wed 2 Jul                    610              6                        69%
+Thu 3 Jul                   1950             19                        69%
+Fri 4 Jul                    580              6                        66%
+Mon 7 Jul                    595              6                        67%
+Tue 8 Jul                    655              6                        27%
+Wed 9 Jul                    610              6                        25%
+Thu 10 Jul                  1980              6                        36%
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes to the platform"
+command = "git log --since='14 days ago' --date=short --format='%ad  %an  %s' -- mesh/ clusters/prod/ apps/seatmap/"
+asks = ["what changed", "platform changes", "mesh upgrade", "git log", "recent deploys"]
+role = "supporting"
+note = "Monday's mesh change set the request of every injected proxy equal to its limit of 2 cores. Before that it was 100m, so a seatmap pod reserved 1100m in total and 70 percent meant 770m."
+output = '''
+2025-07-07  Ravi   mesh: istio 1.24.3 -> 1.24.6, proxy cpu request 100m -> 2 (requests = limits policy)
+2025-07-02  Ravi   clusters/prod: node image update
+2025-06-26  Yuki   seatmap: release 5.9.0
+'''
+
+[[evidence]]
+id = "metrics-server"
+title = "Health of the metrics pipeline"
+command = "kubectl get apiservice v1beta1.metrics.k8s.io; kubectl get pods -n kube-system -l k8s-app=metrics-server"
+asks = ["metrics-server", "is the metrics api working", "are metrics missing", "is the hpa controller broken"]
+role = "red_herring"
+note = "The usual reason for a silent autoscaler is missing metrics. Here they arrive, and the numbers are correct."
+output = '''
+NAME                     SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   True        412d
+NAME                              READY   STATUS    RESTARTS   AGE
+metrics-server-6f7dd4c4c4-hv5kt   1/1     Running   0          16d
+metrics-server-6f7dd4c4c4-t2wlx   1/1     Running   0          16d
+'''
+
+[[evidence]]
+id = "capacity"
+title = "Room for more pods in the cluster"
+command = "kubectl get pods -A --field-selector=status.phase=Pending; kubectl get resourcequota -n booking; kubectl top nodes"
+asks = ["pending pods", "is the cluster full", "node capacity", "resource quota", "can new pods be scheduled"]
+role = "red_herring"
+note = "Nothing is waiting to be scheduled, there is no quota, and the nodes are two thirds idle. The first line answers the pending pods, the second one the quota. The autoscaler never asked for more pods."
+output = '''
+No resources found
+No resources found in booking namespace.
+NAME      CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+node-a1   9812m        31%      48210Mi         39%
+node-a2   10440m       33%      51377Mi         41%
+node-b1   9377m        29%      46902Mi         38%
+node-b2   10918m       34%      52044Mi         42%
+node-c1   9604m        30%      47118Mi         38%
+'''
+
+[[evidence]]
+id = "throttling"
+title = "CPU limit of the seatmap container"
+command = "kubectl exec -n booking seatmap-66d8f7b9c4-2lqxw -c seatmap -- sh -c 'cat /sys/fs/cgroup/cpu.max; egrep \"usage|period|thrott\" /sys/fs/cgroup/cpu.stat'"
+asks = ["cpu throttling", "cpu limit", "cpu.stat", "is it throttled"]
+role = "red_herring"
+note = "The container has no CPU limit and was never throttled. It stops at one core because the program has one main thread."
+output = '''
+max 100000
+usage_usec 86422917340
+nr_periods 0
+nr_throttled 0
+throttled_usec 0
+'''
+
+[truth]
+root_cause = "The autoscaler compares the CPU a pod uses with the CPU it reserves, summed over all its containers. On Monday the mesh upgrade raised the proxy's reservation from 100m to 2 cores, so a pod went from 1100m to 3000m reserved. A seatmap process that is completely busy uses about 1 core, and with the proxy that makes 1080m, or 36 percent. The target of 70 percent can't be reached any more, however bad it gets."
+chain = [
+  "The mesh upgrade set the proxy's CPU request equal to its limit, 2 cores in every pod.",
+  "The autoscaler target is 70 percent of the pod's total request. That was 770m and is now 2100m.",
+  "Node.js runs its code on one thread, so a seatmap pod tops out near 1100m and shows about 36 percent.",
+  "The autoscaler concludes that 4 pods would do and stays at its minimum of 6. Those serve at most 900 of the 1980 requests a second, and the rest wait or time out.",
+  "Scaling by hand only helps until the autoscaler applies its own number again a few minutes later.",
+]
+fixes = [
+  "Right now, raise minReplicas of the autoscaler to 20. The autoscaler respects that, unlike a manual scale.",
+  "Measure only the application: a ContainerResource metric for the seatmap container, stable since Kubernetes 1.30, with 70 percent of its own 1 core.",
+  "Give the proxy a request close to what it uses, about 100m, for example with the annotation sidecar.istio.io/proxyCPU. That restores the old behaviour and frees almost 2 cores for each pod.",
+  "Lowering the target to about 25 percent also gets things moving tonight, but it breaks again the next time somebody changes the proxy.",
+]
+bad_fixes = [
+  { fix = "Scale the deployment by hand again", why = "the autoscaler owns the replica count and took the pods away within minutes the last time" },
+  { fix = "Give the seatmap container more CPU", why = "one Node.js process can't use more than about one core, and a higher request makes the percentage even smaller" },
+  { fix = "Raise maxReplicas", why = "the autoscaler sits at its minimum. It never came near 40" },
+]
+lesson = "A CPU percentage is usage divided by reservation, added up over every container in the pod. A sidecar that reserves a lot and uses little makes a drowning pod look idle."
+spoilers = ["sidecar", "istio", "proxy", "cpu request", "resource request", "reserv", "containerresource", "dilut", "denominator"]

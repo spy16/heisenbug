@@ -1,0 +1,308 @@
+id = "consumers-going-in-circles"
+title = "Kafka consumers are busy, but the backlog keeps growing"
+category = "data"
+difficulty = "medium"
+tags = ["kafka", "queues", "java", "streaming", "performance"]
+hints = [
+  "The consumers do work. Find out whether that work is ever recorded as done.",
+  "Look at how long one batch takes, and at what the group does in the meantime.",
+  "There is a limit on how long a consumer may go between two polls. Do the maths with the batch size.",
+]
+
+[ticket]
+from = "Yusuf, notifications team"
+body = "Our notification consumers are running and logging work, but the lag only goes up. And customers complain they get the same SMS again and again. We went from 6 to 12 consumers and I think it got worse?"
+
+[impact]
+summary = "Login codes don't arrive, while other messages are sent over and over."
+sla_minutes = 25
+metrics = [
+  { label = "Messages waiting", start = 1250000, per_minute = 5200 },
+  { label = "Duplicate SMS sent", start = 122000, per_minute = 640 },
+  { label = "SMS bill for duplicates", prefix = "$", start = 9760, per_minute = 51 },
+]
+beats = [
+  { minute = 5, from = "Support desk", text = "Customers can't log in because their codes never arrive." },
+  { minute = 12, from = "Yusuf, notifications team", text = "One customer got the same delivery message twenty times. Twenty." },
+  { minute = 19, from = "Finance", text = "The SMS provider just sent us an automatic spending alert. Is this expected?" },
+]
+
+[client]
+persona = "an enthusiastic mid-level developer who scaled things up first and is now having doubts"
+environment = "Kafka 3.7, topic notifications with 12 partitions, consumer group notifier (Java client, 12 instances). Each message leads to one HTTP call to an external SMS provider, one after another."
+knows = [
+  "The lag began to climb this morning at about 10:00.",
+  "You scaled from 6 to 12 instances at noon. It did not help.",
+  "Nothing was deployed this week. The consumer settings are the defaults, as far as you remember.",
+  "The SMS provider's status page says 'degraded performance' since this morning, but messages are still going through.",
+  "The volume of incoming messages is normal.",
+  "Offsets are committed by the application after a whole batch has been processed.",
+]
+
+[[evidence]]
+id = "lag"
+title = "Consumer group lag"
+command = "kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group notifier"
+asks = ["consumer lag", "describe consumer group", "offsets", "kafka-consumer-groups"]
+role = "supporting"
+note = "Committed offsets don't move, although every instance is busy. Work gets done but is never recorded."
+output = '''
+
+Warning: Consumer group 'notifier' is rebalancing.
+
+GROUP     TOPIC          PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG     CONSUMER-ID  HOST  CLIENT-ID
+notifier  notifications  0          8812400         8916702         104302  -            -     -
+notifier  notifications  1          8790112         8894130         104018  -            -     -
+notifier  notifications  2          8801550         8905561         104011  -            -     -
+notifier  notifications  3          8799018         8902807         103789  -            -     -
+(8 more partitions, similar)
+'''
+
+[[evidence]]
+id = "consumer-log"
+title = "Log of one consumer"
+command = "kubectl logs notifier-4 | tail -9"
+asks = ["consumer logs", "application logs", "errors in the consumer", "why does it rebalance"]
+role = "key"
+note = "The batch took 405 seconds, the limit is 300. The consumer is thrown out of the group while it is still working, and its commit is rejected."
+output = '''
+14:02:11 INFO  polled 500 records from notifications-4
+14:07:11 WARN  [Consumer clientId=notifier-4, groupId=notifier] consumer poll timeout has expired. This means the time between subsequent calls to poll() was longer than the configured max.poll.interval.ms, which typically implies that the poll loop is spending too much time processing messages.
+14:07:11 INFO  [Consumer clientId=notifier-4, groupId=notifier] Member notifier-4-7c1e sending LeaveGroup request to coordinator
+14:08:56 INFO  processed 500 records in 405118 ms
+14:08:56 ERROR commit failed: org.apache.kafka.clients.consumer.CommitFailedException: Offset commit cannot be completed since the consumer is not part of an active group
+14:08:57 INFO  [Consumer clientId=notifier-4, groupId=notifier] (Re-)joining group
+14:09:20 INFO  polled 500 records from notifications-9
+'''
+
+[[evidence]]
+id = "config"
+title = "Effective consumer settings"
+command = "kubectl logs notifier-4 | grep -A40 'ConsumerConfig values' | egrep 'max.poll|session.timeout|auto.commit|heartbeat'"
+asks = ["consumer config", "max.poll.interval", "max.poll.records", "session timeout", "consumer settings"]
+role = "key"
+note = "500 records in at most 300 seconds leaves 600 ms per message. That was plenty while the provider was fast."
+output = '''
+        enable.auto.commit = false
+        heartbeat.interval.ms = 3000
+        max.poll.interval.ms = 300000
+        max.poll.records = 500
+        session.timeout.ms = 45000
+'''
+
+[[evidence]]
+id = "sms-latency"
+title = "Response time of the SMS provider"
+command = "histogram_quantile(0.5, rate(sms_request_duration_seconds_bucket[5m]))  # hourly"
+asks = ["sms provider latency", "how long does each call take", "external api latency", "processing time per message", "is the sms provider slow"]
+role = "key"
+note = "Each call went from 85 ms to 810 ms at 10:00. 500 calls in a row now need about 405 seconds, not 43."
+output = '''
+08:00   0.084
+09:00   0.086
+10:00   0.655
+11:00   0.790
+12:00   0.804
+13:00   0.812
+14:00   0.810
+'''
+
+[[evidence]]
+id = "brokers"
+title = "Broker health"
+command = "kafka-topics.sh --bootstrap-server kafka:9092 --describe --under-replicated-partitions; kafka-log-dirs summary"
+asks = ["is kafka healthy", "broker status", "under replicated partitions", "kafka logs"]
+role = "red_herring"
+note = "No partitions are under-replicated, and the brokers are healthy. Kafka is doing exactly what it was told to."
+output = '''
+(no under-replicated partitions)
+broker 1: online, 41% disk
+broker 2: online, 40% disk
+broker 3: online, 41% disk
+'''
+
+[[evidence]]
+id = "producer-rate"
+title = "Incoming message rate"
+command = "sum(rate(kafka_topic_partition_current_offset{topic=\"notifications\"}[5m]))  # hourly"
+asks = ["is there more traffic", "producer rate", "message volume", "incoming rate"]
+role = "red_herring"
+note = "The input is flat. The backlog comes from the consuming side."
+output = '''
+08:00   86.1
+09:00   88.4
+10:00   87.0
+11:00   85.9
+12:00   88.8
+13:00   87.3
+14:00   86.7
+'''
+
+[[evidence]]
+id = "resources"
+title = "CPU and memory of the consumers"
+command = "kubectl top pods -l app=notifier"
+asks = ["consumer cpu", "consumer memory", "kubectl top", "garbage collection", "are the consumers overloaded"]
+role = "red_herring"
+note = "The consumers are almost idle. They spend their time waiting for HTTP responses."
+output = '''
+NAME          CPU(cores)   MEMORY(bytes)
+notifier-0    21m          388Mi
+notifier-1    19m          391Mi
+notifier-2    23m          385Mi
+notifier-3    20m          402Mi
+notifier-4    18m          379Mi
+'''
+
+[[evidence]]
+id = "sms-http"
+title = "SMS calls and their status codes"
+command = "kubectl logs notifier-4 | grep SmsClient | tail -4; sum by (status) (increase(sms_requests_total[1h]))"
+asks = ["http client logs", "status codes", "response codes from the sms provider", "are the sms calls failing", "http errors", "is the provider returning errors", "429", "rate limit", "retries"]
+role = "supporting"
+note = "Every call succeeds, only slowly. No errors, no retries and no rate limiting, so nothing here would raise an alarm. The same successful calls are simply made again for the next attempt at a batch."
+output = '''
+14:08:53 INFO  SmsClient POST /v2/messages -> 202 Accepted in 806 ms
+14:08:54 INFO  SmsClient POST /v2/messages -> 202 Accepted in 813 ms
+14:08:55 INFO  SmsClient POST /v2/messages -> 202 Accepted in 809 ms
+14:08:56 INFO  SmsClient POST /v2/messages -> 202 Accepted in 811 ms
+
+{status="202"}       38412
+{status="429"}           0
+{status="5xx"}           0
+{status="timeout"}       0
+'''
+
+[[evidence]]
+id = "sms-client-settings"
+title = "Settings of the SMS client"
+command = "kubectl exec notifier-4 -- grep -A7 '^sms:' /app/config/application.yaml"
+asks = ["http timeout", "timeout setting", "sms client config", "read timeout", "connection pool", "retry settings", "application config"]
+role = "supporting"
+note = "A single call may take up to 10 seconds, so calls of 0.8 seconds never trip this limit. It guards each call. Nothing guards the sum of 500 of them."
+output = '''
+sms:
+  base-url: https://api.sms-provider.example/v2
+  connect-timeout: 2s
+  read-timeout: 10s
+  max-retries: 2
+  retry-on: [500, 502, 503, 504]
+  max-connections: 20
+'''
+
+[[evidence]]
+id = "poll-loop"
+title = "Source of the consumer loop"
+command = "sed -n '41,60p' src/main/java/notify/NotificationConsumer.java"
+asks = ["poll loop code", "consumer code", "show me the code", "how are messages processed", "when does it commit", "is it processing in parallel", "source code"]
+role = "key"
+note = "One thread polls, sends every message of the batch one by one, and only then commits and polls again. The time between two polls is the batch size times the duration of a call. A failed commit is logged and forgotten."
+output = '''
+41  while (running.get()) {
+42      ConsumerRecords<String, Notification> records = consumer.poll(Duration.ofMillis(500));
+43      if (records.isEmpty()) continue;
+44      log.info("polled {} records from {}", records.count(), names(records.partitions()));
+45
+46      long start = System.currentTimeMillis();
+47      for (ConsumerRecord<String, Notification> r : records) {
+48          sms.send(r.value());          // returns when the provider has answered
+49      }
+50      log.info("processed {} records in {} ms", records.count(), System.currentTimeMillis() - start);
+51
+52      try {
+53          consumer.commitSync();
+54      } catch (CommitFailedException e) {
+55          log.error("commit failed: " + e);
+56      }
+57  }
+'''
+
+[[evidence]]
+id = "coordinator-log"
+title = "Broker log for this consumer group"
+command = "ssh kafka-2 grep 'group notifier' /var/log/kafka/server.log | tail -5"
+asks = ["broker logs", "group coordinator log", "kafka server log", "rebalances", "why do members leave", "group generation"]
+role = "supporting"
+note = "A member leaves every few minutes and tells the broker why. Each time the group has to wait for the members that are still busy, so nobody owns a partition for long."
+output = '''
+[2025-06-12 14:07:11,214] INFO [GroupCoordinator 2]: Preparing to rebalance group notifier in state PreparingRebalance with old generation 97 (__consumer_offsets-16) (reason: Removing member notifier-4-7c1e on LeaveGroup; client reason: consumer poll timeout has expired.) (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:09:20,031] INFO [GroupCoordinator 2]: Stabilized group notifier generation 98 (__consumer_offsets-16) with 11 members (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:09:20,044] INFO [GroupCoordinator 2]: Assignment received from leader notifier-0-b3f0 for group notifier for generation 98. The group has 11 members, 0 of which are static. (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:14:20,117] INFO [GroupCoordinator 2]: Preparing to rebalance group notifier in state PreparingRebalance with old generation 98 (__consumer_offsets-16) (reason: Removing member notifier-9-e2a4 on LeaveGroup; client reason: consumer poll timeout has expired.) (kafka.coordinator.group.GroupCoordinator)
+[2025-06-12 14:16:12,630] INFO [GroupCoordinator 2]: Stabilized group notifier generation 99 (__consumer_offsets-16) with 12 members (kafka.coordinator.group.GroupCoordinator)
+'''
+
+[[evidence]]
+id = "pods"
+title = "Consumer pods and restarts"
+command = "kubectl get pods -l app=notifier"
+asks = ["are the consumers restarting", "pod status", "kubectl get pods", "crash loop", "how many consumers are running", "restarts"]
+role = "red_herring"
+note = "All 12 run and none has restarted. The processes are fine. It is their membership in the group that comes and goes."
+output = '''
+NAME          READY   STATUS    RESTARTS   AGE
+notifier-0    1/1     Running   0          9d
+notifier-1    1/1     Running   0          9d
+notifier-10   1/1     Running   0          138m
+notifier-11   1/1     Running   0          138m
+notifier-2    1/1     Running   0          9d
+notifier-3    1/1     Running   0          9d
+notifier-4    1/1     Running   0          9d
+notifier-5    1/1     Running   0          9d
+notifier-6    1/1     Running   0          139m
+notifier-7    1/1     Running   0          139m
+notifier-8    1/1     Running   0          139m
+notifier-9    1/1     Running   0          139m
+'''
+
+[[evidence]]
+id = "changes"
+title = "Releases of the notifier"
+command = "helm history notifier --max 3"
+asks = ["what changed", "recent deploys", "release history", "was anything deployed", "rollback", "last release"]
+role = "red_herring"
+note = "The last release is nine days old and ran well until this morning. There is nothing to roll back."
+output = '''
+REVISION  UPDATED                   STATUS      CHART           APP VERSION  DESCRIPTION
+21        Wed May 14 13:20:44 2025  superseded  notifier-1.8.0  5.2.0        Upgrade complete
+22        Tue May 27 09:31:02 2025  superseded  notifier-1.8.0  5.2.1        Upgrade complete
+23        Tue Jun  3 10:06:17 2025  deployed    notifier-1.8.1  5.3.0        Upgrade complete
+'''
+
+[[evidence]]
+id = "provider-status"
+title = "Status page of the SMS provider"
+command = "curl -s https://status.sms-provider.example/api/v2/incidents/unresolved.json | jq -r '.incidents[0] | .name, .impact, .started_at, .incident_updates[0].body'"
+asks = ["sms provider status", "status page", "is the provider down", "provider incident", "third party outage", "contact the provider"]
+role = "supporting"
+note = "The provider confirms slow responses from shortly before 10:00 and says messages still go through. It explains the trigger, but a slow provider alone would mean slow progress, not none."
+output = '''
+Elevated API response times
+minor
+2025-06-12T09:56:00Z
+Requests to the messaging API are accepted and delivered, but take longer than usual to answer. We have identified the cause and are adding capacity. No action is needed on your side.
+'''
+
+[truth]
+root_cause = "The SMS provider became about ten times slower, so a batch of 500 sequential calls now takes around 405 seconds and exceeds max.poll.interval.ms of 300 seconds. The consumer is removed from the group before it can commit. The partition goes to another consumer, which sends the same batch again, and so on without progress."
+chain = [
+  "At 10:00 the SMS provider slowed from 85 ms to about 810 ms per call.",
+  "A batch of 500 calls, one after another, went from 43 seconds to 405 seconds, past the 300 second poll limit.",
+  "The consumer leaves the group while still sending messages, and its offset commit is rejected.",
+  "The group rebalances, and another consumer starts the same batch from the old offset. The lag grows and customers get duplicates.",
+  "Doubling the instances added more members that time out, and so more rebalances.",
+]
+fixes = [
+  "Lower max.poll.records so that a batch fits well within the limit, for example 50 records at about 40 seconds. Progress is committed again and the duplicates stop.",
+  "Raising max.poll.interval.ms above the worst batch time also works, at the cost of noticing stuck consumers later.",
+  "To clear the backlog, send the calls within a batch concurrently, with a timeout on each one. With 12 partitions at 0.8 seconds per call, sequential sending cannot keep up with 87 messages per second.",
+  "Make sending idempotent, for example with a key per message, so a repeated batch does not send a second SMS.",
+]
+bad_fixes = [
+  { fix = "Add even more consumers", why = "12 partitions feed at most 12 consumers, and each new member triggers another rebalance" },
+  { fix = "Raise session.timeout.ms", why = "heartbeats run on a separate thread and were fine. The limit that was hit is the poll interval" },
+  { fix = "Commit offsets before processing", why = "it stops duplicates, but loses messages such as login codes when a consumer fails" },
+  { fix = "Skip to the latest offset", why = "it throws away the whole backlog, and the next batch times out in the same way" },
+]
+lesson = "Kafka measures whether you are alive by how often you poll. When a dependency slows down, a batch size that was safe can turn into an endless loop."
+spoilers = ["max.poll", "poll interval", "rebalanc", "batch is too", "timing out", "kicked out"]

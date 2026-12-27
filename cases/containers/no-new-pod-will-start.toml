@@ -1,0 +1,309 @@
+id = "no-new-pod-will-start"
+title = "The old pods run fine, but no new one will start"
+category = "containers"
+difficulty = "easy"
+tags = ["kubernetes", "containers", "deployments", "configuration"]
+hints = [
+  "The container says why it dies. Read its last words before you look at the cluster.",
+  "It complains about a value that nobody on the team wrote. Where else can a container's settings come from?",
+  "Compare the time that value could first appear with the age of the pods that still work.",
+]
+
+[ticket]
+from = "Nadia, ledger team"
+body = "We shipped a release this morning and its pods crashed at startup, so we rolled back. Now the pod from the rollback crashes too, and that is the exact version that has been running for days. Four old pods are still fine, but whenever we lose one, its replacement won't start. The same image starts every time on my laptop."
+
+[impact]
+summary = "Card transactions are booked late. The bank closes its books at 16:00, and node maintenance keeps taking the old pods away."
+sla_minutes = 25
+metrics = [
+  { label = "Transactions not yet booked", start = 14640, per_minute = 240 },
+  { label = "Minutes until the books close", start = 178, per_minute = -1 },
+]
+beats = [
+  { minute = 5, from = "Platform team", text = "The next node in the maintenance is due in 20 minutes, and one of your pods is on it. Go or no go?" },
+  { minute = 12, from = "Release manager", text = "Can't we just restart the whole deployment and give everybody a clean start?" },
+  { minute = 20, from = "Treasury", text = "If the backlog isn't gone by 16:00 we report wrong balances. What do I tell them?" },
+]
+
+[client]
+persona = "a confident Go developer who insists that nothing in their own code or settings changed, and is right about that"
+environment = "Kubernetes 1.33, namespace payments. ledger is a Go worker with 6 replicas. It takes transactions from a queue and books them in Postgres. Port 8080 only serves a health check and metrics."
+knows = [
+  "Release 2.18.0 went out at 10:55 and its pods crashed. You rolled back to 2.17.3 at 11:08.",
+  "2.17.3 has been running since last Wednesday without a single restart. The four pods that still work are 2.17.3 as well.",
+  "A new pod dies within a second of starting, every time.",
+  "The platform team is replacing nodes today. At 12:31 that took away a healthy pod, and its replacement never came up.",
+  "On your laptop you start the same image with docker and the same settings. It works.",
+  "Nobody on your team touched the deployment settings, the secrets or the database this week, apart from the release itself.",
+  "At about 09:40 this morning the reporting team got an address inside the cluster for ledger, so that their dashboard can read its numbers. That works fine, and they didn't touch your deployment.",
+]
+
+[[evidence]]
+id = "pods"
+title = "Pod status"
+command = "kubectl get pods -n payments -l app=ledger -o wide"
+asks = ["kubectl get pods", "pod status", "how many restarts", "which node are they on", "which pods are failing"]
+role = "supporting"
+note = "All six pods come from the same ReplicaSet, so they share one template. A healthy and a crashing pod even sit on the same node, worker-5. What separates them is when they started."
+output = '''
+NAME                      READY   STATUS             RESTARTS         AGE    IP            NODE       NOMINATED NODE   READINESS GATES
+ledger-7d9c6bf5c8-4hxqz   1/1     Running            0                6d3h   10.244.3.18   worker-3   <none>           <none>
+ledger-7d9c6bf5c8-9vk2m   0/1     CrashLoopBackOff   10 (4m38s ago)   31m    10.244.5.42   worker-5   <none>           <none>
+ledger-7d9c6bf5c8-c6wtn   1/1     Running            0                6d3h   10.244.5.11   worker-5   <none>           <none>
+ledger-7d9c6bf5c8-k2rjd   0/1     CrashLoopBackOff   26 (4m51s ago)   114m   10.244.4.77   worker-4   <none>           <none>
+ledger-7d9c6bf5c8-tq8zb   1/1     Running            0                6d3h   10.244.4.9    worker-4   <none>           <none>
+ledger-7d9c6bf5c8-xm5vp   1/1     Running            0                6d3h   10.244.1.23   worker-1   <none>           <none>
+'''
+
+[[evidence]]
+id = "logs"
+title = "Log of a crashing pod"
+command = "kubectl logs -n payments ledger-7d9c6bf5c8-9vk2m"
+asks = ["kubectl logs", "application logs", "previous logs", "why does it crash", "error message"]
+role = "key"
+note = "ledger expects a port number in LEDGER_PORT and finds a URL. Nobody on the team wrote that value, and 10.96.143.27 is a cluster-internal Service address."
+output = '''
+12:57:24 INFO  starting ledger version=2.17.3 commit=4be21d7 go=go1.23.6
+12:57:24 FATAL envconfig.Process: assigning LEDGER_PORT to Port: converting 'tcp://10.96.143.27:80' to type int. details: strconv.ParseInt: parsing "tcp://10.96.143.27:80": invalid syntax
+'''
+
+[[evidence]]
+id = "describe"
+title = "Last state and events of a crashing pod"
+command = "kubectl describe pod -n payments ledger-7d9c6bf5c8-9vk2m"
+asks = ["describe pod", "events", "exit code", "last state", "is it OOM killed", "is a health check failing"]
+role = "supporting"
+note = "Exit code 1 within the same second. The program gives up by itself. It is not killed for memory, and no health check is involved."
+output = '''
+    Image:          registry.example/payments/ledger:2.17.3
+    Port:           8080/TCP
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Tue, 16 Sep 2025 12:57:24 +0000
+      Finished:     Tue, 16 Sep 2025 12:57:24 +0000
+    Ready:          False
+    Restart Count:  10
+    Limits:
+      memory:  512Mi
+    Requests:
+      cpu:     250m
+      memory:  256Mi
+Events:
+  Type     Reason     Age                   From               Message
+  ----     ------     ----                  ----               -------
+  Normal   Scheduled  31m                   default-scheduler  Successfully assigned payments/ledger-7d9c6bf5c8-9vk2m to worker-5
+  Normal   Pulled     4m38s (x11 over 31m)  kubelet            Container image "registry.example/payments/ledger:2.17.3" already present on machine
+  Warning  BackOff    62s (x141 over 31m)   kubelet            Back-off restarting failed container ledger in pod ledger-7d9c6bf5c8-9vk2m_payments(6f0c1d52-93ab-4c5e-8a27-d1b80e4f7a36)
+'''
+
+[[evidence]]
+id = "fresh-env"
+title = "Settings visible inside a brand-new container"
+command = "kubectl run envcheck -n payments --rm -i --restart=Never --image=busybox:1.36 -- env | grep ^LEDGER | sort"
+asks = ["environment variables", "env in a new pod", "where does LEDGER_PORT come from", "run a test pod", "kubectl debug"]
+role = "key"
+note = "A bare busybox pod with no settings of its own gets these too. Kubernetes writes them into every new container, one set for each Service in the namespace. LEDGER_PORT is one of them."
+output = '''
+LEDGER_PORT=tcp://10.96.143.27:80
+LEDGER_PORT_80_TCP=tcp://10.96.143.27:80
+LEDGER_PORT_80_TCP_ADDR=10.96.143.27
+LEDGER_PORT_80_TCP_PORT=80
+LEDGER_PORT_80_TCP_PROTO=tcp
+LEDGER_SERVICE_HOST=10.96.143.27
+LEDGER_SERVICE_PORT=80
+LEDGER_SERVICE_PORT_HTTP=80
+'''
+
+[[evidence]]
+id = "old-env"
+title = "Settings visible inside a pod that works"
+command = "kubectl exec -n payments ledger-7d9c6bf5c8-c6wtn -- env | grep ^LEDGER | sort"
+asks = ["env in a healthy pod", "compare the pods", "environment of the old pod", "what is different in the running pods"]
+role = "key"
+note = "Only the four values from the deployment. The environment is fixed when a container starts, so these pods never saw the new ones. They would if they were restarted."
+output = '''
+LEDGER_DATABASE_HOST=pg-ledger
+LEDGER_DATABASE_PASSWORD_FILE=/var/run/secrets/ledger/password
+LEDGER_LOG_LEVEL=info
+LEDGER_QUEUE_URL=amqp://rabbit:5672/
+'''
+
+[[evidence]]
+id = "services"
+title = "Services in the namespace"
+command = "kubectl get svc -n payments"
+asks = ["kubectl get svc", "services", "what is 10.96.143.27", "who owns that ip", "cluster ip"]
+role = "key"
+note = "A Service called ledger appeared at 09:41. Every pod started before that works, and every pod started after it crashes."
+output = '''
+NAME         TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)              AGE
+ledger       ClusterIP   10.96.143.27    <none>        80/TCP               3h21m
+pg-ledger    ClusterIP   10.101.18.204   <none>        5432/TCP             311d
+rabbit       ClusterIP   10.104.77.9     <none>        5672/TCP,15672/TCP   311d
+statements   ClusterIP   10.98.210.66    <none>        80/TCP               96d
+'''
+
+[[evidence]]
+id = "manifest"
+title = "Container section of the deployment"
+command = "kubectl get deploy ledger -n payments -o yaml | sed -n '/containers:/,/resources:/p'"
+asks = ["deployment yaml", "manifest", "is the port configured", "config of the deployment", "configmap", "secrets"]
+role = "supporting"
+note = "LEDGER_PORT isn't set here. The team relies on the default in the code, so nothing of their own overrides the generated value."
+output = '''
+      containers:
+      - env:
+        - name: LEDGER_LOG_LEVEL
+          value: info
+        - name: LEDGER_QUEUE_URL
+          value: amqp://rabbit:5672/
+        - name: LEDGER_DATABASE_HOST
+          value: pg-ledger
+        - name: LEDGER_DATABASE_PASSWORD_FILE
+          value: /var/run/secrets/ledger/password
+        image: registry.example/payments/ledger:2.17.3
+        imagePullPolicy: IfNotPresent
+        name: ledger
+        ports:
+        - containerPort: 8080
+          protocol: TCP
+        resources:
+'''
+
+[[evidence]]
+id = "config-code"
+title = "How ledger reads its settings"
+command = "git show v2.17.3:internal/config/config.go"
+asks = ["config code", "source code", "how is the port read", "default port", "what changed in the code"]
+role = "supporting"
+note = "The prefix ledger and the field Port make LEDGER_PORT. The code has always read that name. Until today nothing set it."
+output = '''
+type Config struct {
+	Port                 int    `default:"8080"` // health check and metrics
+	LogLevel             string `split_words:"true" default:"info"`
+	QueueURL             string `split_words:"true" required:"true"`
+	DatabaseHost         string `split_words:"true" required:"true"`
+	DatabasePasswordFile string `split_words:"true" required:"true"`
+}
+
+func Load() (Config, error) {
+	var c Config
+	err := envconfig.Process("ledger", &c)
+	return c, err
+}
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent commits to the cluster configuration"
+command = "git log --since='8 days ago' --date=format:'%Y-%m-%d %H:%M' --format='%ad  %an  %s' -- payments/"
+asks = ["what changed", "recent changes", "git log", "rollout history", "who deployed", "audit log"]
+role = "supporting"
+note = "The first change of the day came 74 minutes before the release that got the blame."
+output = '''
+2025-09-16 11:08  Nadia   ledger: back to 2.17.3
+2025-09-16 10:55  Nadia   ledger: release 2.18.0
+2025-09-16 09:41  Jonas   reporting: add a Service for ledger, port 80 to 8080
+2025-09-10 09:50  Nadia   ledger: release 2.17.3
+'''
+
+[[evidence]]
+id = "images"
+title = "Image running in each pod"
+command = "kubectl get pods -n payments -l app=ledger -o custom-columns='NAME:.metadata.name,NODE:.spec.nodeName,IMAGE ID:.status.containerStatuses[0].imageID'"
+asks = ["is it the same image", "image digest", "was the tag overwritten", "cpu architecture", "arm or amd64"]
+role = "red_herring"
+note = "The same digest everywhere, so nobody pushed a different build under the old tag. It runs on worker-4 and worker-5, so it isn't the wrong architecture either."
+output = '''
+NAME                      NODE       IMAGE ID
+ledger-7d9c6bf5c8-4hxqz   worker-3   registry.example/payments/ledger@sha256:3f9ac1d07be24c5588f1e06a9d2b7743c0e85b1f6a4d92e7705c3b8ea16df402
+ledger-7d9c6bf5c8-9vk2m   worker-5   registry.example/payments/ledger@sha256:3f9ac1d07be24c5588f1e06a9d2b7743c0e85b1f6a4d92e7705c3b8ea16df402
+ledger-7d9c6bf5c8-c6wtn   worker-5   registry.example/payments/ledger@sha256:3f9ac1d07be24c5588f1e06a9d2b7743c0e85b1f6a4d92e7705c3b8ea16df402
+ledger-7d9c6bf5c8-k2rjd   worker-4   registry.example/payments/ledger@sha256:3f9ac1d07be24c5588f1e06a9d2b7743c0e85b1f6a4d92e7705c3b8ea16df402
+ledger-7d9c6bf5c8-tq8zb   worker-4   registry.example/payments/ledger@sha256:3f9ac1d07be24c5588f1e06a9d2b7743c0e85b1f6a4d92e7705c3b8ea16df402
+ledger-7d9c6bf5c8-xm5vp   worker-1   registry.example/payments/ledger@sha256:3f9ac1d07be24c5588f1e06a9d2b7743c0e85b1f6a4d92e7705c3b8ea16df402
+'''
+
+[[evidence]]
+id = "laptop"
+title = "The same image on a laptop"
+command = "docker run --rm --env-file ledger.env registry.example/payments/ledger:2.17.3"
+asks = ["run it locally", "docker run", "does it work on your machine", "test the image"]
+role = "red_herring"
+note = "The image is fine. Docker doesn't know about Kubernetes Services, so the extra values never appear here."
+output = '''
+13:01:12 INFO  starting ledger version=2.17.3 commit=4be21d7 go=go1.23.6
+13:01:12 INFO  connected to postgres host=localhost
+13:01:12 INFO  health check and metrics on :8080
+13:01:12 INFO  consuming queue=transactions prefetch=20
+'''
+
+[[evidence]]
+id = "resources"
+title = "CPU and memory of pods and nodes"
+command = "kubectl top pods -n payments -l app=ledger; kubectl top nodes"
+asks = ["memory usage", "cpu usage", "kubectl top", "is the node full", "node health", "disk pressure"]
+role = "red_herring"
+note = "The four working pods are far below their limits and the nodes have room. The crashing pods don't live long enough to be measured."
+output = '''
+NAME                      CPU(cores)   MEMORY(bytes)
+ledger-7d9c6bf5c8-4hxqz   188m         97Mi
+ledger-7d9c6bf5c8-c6wtn   191m         94Mi
+ledger-7d9c6bf5c8-tq8zb   186m         99Mi
+ledger-7d9c6bf5c8-xm5vp   190m         96Mi
+NAME       CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+worker-1   2210m        28%      11804Mi         38%
+worker-3   1984m        25%      12377Mi         40%
+worker-4   2467m        31%      13120Mi         42%
+worker-5   2302m        29%      12691Mi         41%
+worker-6   412m         5%       2217Mi          7%
+'''
+
+[[evidence]]
+id = "queue"
+title = "Transaction queue"
+command = "rabbitmqctl -q list_queues name messages consumers"
+asks = ["queue backlog", "rabbitmq", "is the queue reachable", "how far behind are we", "consumers"]
+role = "supporting"
+note = "The queue is healthy and has four consumers, one for each old pod. Four pods book about 660 transactions a minute and 900 arrive, so the backlog grows by 240."
+output = '''
+name	messages	consumers
+transactions	14640	4
+'''
+
+[[evidence]]
+id = "release-log"
+title = "Log of the 2.18.0 pods from this morning"
+command = "logcli query --since=3h '{namespace=\"payments\", app=\"ledger\"} |= \"FATAL\"' --limit=2 --output=raw --forward"
+asks = ["logs of the new release", "why did 2.18.0 fail", "logs of the failed release", "loki"]
+role = "supporting"
+note = "The same error, 13 minutes before the rollback. The release was never the problem. It was simply the first thing to start new pods after 09:41."
+output = '''
+10:55:19 FATAL envconfig.Process: assigning LEDGER_PORT to Port: converting 'tcp://10.96.143.27:80' to type int. details: strconv.ParseInt: parsing "tcp://10.96.143.27:80": invalid syntax
+10:55:19 FATAL envconfig.Process: assigning LEDGER_PORT to Port: converting 'tcp://10.96.143.27:80' to type int. details: strconv.ParseInt: parsing "tcp://10.96.143.27:80": invalid syntax
+'''
+
+[truth]
+root_cause = "The reporting team created a Service named ledger in the same namespace. For every Service, Kubernetes adds variables to each new container, among them LEDGER_PORT=tcp://10.96.143.27:80. ledger reads LEDGER_PORT as its own port number, can't parse the URL, and exits. Pods started before the Service existed don't have the variable, so they keep running."
+chain = [
+  "At 09:41 a Service named ledger was added, so that a dashboard could reach the pods.",
+  "From then on, every container started in the namespace gets LEDGER_PORT and seven more LEDGER_ variables from Kubernetes.",
+  "The app reads its settings with the prefix LEDGER_. It takes the generated LEDGER_PORT for its own, fails to turn a URL into a number, and exits with code 1.",
+  "The 10:55 release was the first thing to start new pods, so it got the blame. The rollback and the node maintenance also start new pods, and those fail the same way.",
+]
+fixes = [
+  "Set enableServiceLinks: false in the pod template. ledger finds its peers by DNS name and needs none of these variables.",
+  "Setting LEDGER_PORT to 8080 in the deployment also works at once, because the pod's own values win over the generated ones.",
+  "Or give the Service another name, such as ledger-metrics, and tell the reporting team. Hold the node maintenance until new pods start.",
+]
+bad_fixes = [
+  { fix = "Restart the whole deployment", why = "the four working pods only work because they started before 09:41. A restart gives them the same bad value" },
+  { fix = "Roll back to an even older version", why = "every version reads the same setting, and any new pod gets the bad value" },
+  { fix = "Give the pods more memory or more time to start", why = "the program exits by itself in its first second because of a setting it can't read" },
+]
+lesson = "Every Service in a namespace adds variables to every container started after it. If a version that always worked won't start any more, compare what a new container is given, not only what it runs."
+spoilers = ["service link", "servicelink", "ledger_port", "environment variable", "env var", "tcp://", "envconfig", "injected", "same name", "service named"]

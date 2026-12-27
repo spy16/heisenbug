@@ -1,0 +1,317 @@
+id = "login-works-lists-hang"
+title = "The depot can log in, but every list hangs"
+category = "network"
+difficulty = "hard"
+tags = ["network", "tcp", "vpn", "linux", "firewall"]
+
+hints = [
+  "Don't ask which feature is broken. Put what works and what hangs side by side, and look for one property that separates them.",
+  "Capture one hanging list on both ends. The server sends, and sends again. Who throws it away, and does anybody tell the server?",
+  "An ordinary ping is tiny. Try ones that fill a packet, with fragmentation forbidden, from the server towards the depot.",
+]
+
+[ticket]
+from = "Kasia, IT contact at the Gdynia depot"
+body = "Since we opened this morning nobody here can load a truck list. The app logs in fine, looking up a single parcel is instant, but the list for a truck just sits there for 30 seconds and then says 'no answer from server'. The other depots work normally. I have restarted everything that has a plug."
+
+[impact]
+summary = "Trucks at the Gdynia depot can't be loaded, because nobody can print a load list."
+sla_minutes = 35
+metrics = [
+  { label = "Parcels stuck at the depot", start = 2100, per_minute = 19 },
+  { label = "Late delivery penalties", prefix = "$", start = 6300, per_minute = 57 },
+]
+beats = [
+  { minute = 6, from = "Gdynia depot", text = "Eleven drivers are standing in the yard drinking coffee. The coffee is running out." },
+  { minute = 14, from = "Network team", text = "The new link is at 3% load with no loss at 30 ms. We ran the speed test again: over 400 Mbit/s. The link is not the problem." },
+  { minute = 23, from = "Piotr, operations manager", text = "The app vendor offers to raise the timeout from 30 to 120 seconds right now. Should I say yes?" },
+]
+
+[client]
+persona = "a practical local IT contact who observes well, describes exactly what she sees, and doesn't pretend to understand networks"
+environment = "The transport app on 18 Linux PCs (Ubuntu 24.04, 10.77.8.0/24) in the Gdynia depot talks plain HTTP to tms-1 (10.50.1.20:8080, nginx 1.24 in front of the application, Ubuntu 24.04) in the company data centre, over a site-to-site VPN. Five other depots use the same server, each over its own VPN link."
+knows = [
+  "It began when the depot opened today, Monday, at 06:00. On Friday evening everything worked. The depot is closed at weekends.",
+  "Login works, and searching for one parcel by its number is instant. The list for a truck hangs, for every truck, on all 18 PCs. So do customs documents.",
+  "On Saturday the network team replaced the VPN link of the depot with a new, faster one, on both ends. They tested it that morning and were happy with it.",
+  "The other five depots haven't been moved yet. They have no problems today.",
+  "Uploading photos of damaged parcels works, and it is fast, although the photos have several megabytes.",
+  "Two lists did load this morning, both on PCs where somebody had just uploaded photos. A quarter of an hour later the same PCs were hanging again.",
+  "The app wasn't updated since September. You reinstalled it on one PC, and it made no difference.",
+]
+
+[[evidence]]
+id = "curl"
+title = "Three requests from a depot PC, by hand"
+command = "curl -s -o /dev/null -m 30 -w '%{http_code} %{size_download} bytes  connect=%{time_connect}  total=%{time_total}\\n' http://10.50.1.20:8080/<path>"
+asks = ["curl", "reproduce the problem", "try it from the command line", "is it the app", "exact error", "can the pc connect to the server"]
+role = "supporting"
+note = "Reproduced without the app. The connection is established in 29 ms every time. For the list not a single byte arrives, not even the first line of the answer."
+output = '''
+/api/login                    200 312 bytes  connect=0.028546  total=0.077245
+/api/parcels/77120418         200 1021 bytes  connect=0.028697  total=0.071111
+/api/trucks/T-118/parcels     000 0 bytes  connect=0.029068  total=30.006833
+'''
+
+[[evidence]]
+id = "access-log"
+title = "Server's access log for the depot"
+command = "ssh tms-1 \"grep 10.77.8.34 /var/log/nginx/access.log | tail -4\"   # client, request, status, bytes sent, seconds"
+asks = ["server logs", "nginx logs", "access log", "does the request arrive", "does the server answer", "errors on the server", "is the server slow"]
+role = "supporting"
+note = "According to nginx the list was answered in 47 ms with status 200. nginx is done when it has handed the bytes to its own kernel. Whether they arrive is not its business, so this log can't show the problem."
+output = '''
+20/Oct/2025:07:41:26 +0000 10.77.8.34 "POST /api/login HTTP/1.1" 200 476 0.019
+20/Oct/2025:07:41:27 +0000 10.77.8.34 "GET /api/parcels/77120418 HTTP/1.1" 200 1186 0.010
+20/Oct/2025:07:41:29 +0000 10.77.8.34 "GET /api/trucks/T-118/parcels HTTP/1.1" 200 30680 0.047
+20/Oct/2025:07:42:11 +0000 10.77.8.34 "GET /api/trucks/T-121/parcels HTTP/1.1" 200 27312 0.044
+'''
+
+[[evidence]]
+id = "by-kind"
+title = "Requests from the depot this morning, by kind"
+command = "tms-app-stats --site gdynia --since 06:00 --by kind   # from the app's own telemetry"
+asks = ["which requests fail", "what works and what doesn't", "error rate", "is there a pattern", "response sizes", "how many requests fail", "app logs"]
+role = "key"
+note = "Everything with a small answer works and everything with a big answer hangs. An upload is big in the other direction, and its answer is tiny. The dividing line lies somewhere between 1.3 and 11 kB."
+output = '''
+KIND               SENDS        ANSWER          OK    NO ANSWER
+login              0.2 kB       0.5 kB          37    0
+parcel lookup      0.1 kB       1.1-1.3 kB      214   0
+photo upload       2-4 MB       0.2 kB          9     0
+truck list         0.1 kB       11-64 kB        2     163
+customs document   0.1 kB       80-900 kB       0     21
+'''
+
+[[evidence]]
+id = "capture-client"
+title = "Packets of one hanging list, captured on the depot PC"
+command = "tcpdump -nn -i eth0 host 10.50.1.20 and tcp port 8080"
+asks = ["tcpdump on the client", "packet capture", "wireshark", "what arrives at the pc", "capture in the depot"]
+role = "key"
+note = "The handshake and the request are fine, and the server confirms the request. Then 30 seconds of silence until the client gives up. Note 'mss 1460' in both SYNs: each side invites full 1500-byte packets."
+output = '''
+07:41:29.299883 IP 10.77.8.34.45758 > 10.50.1.20.8080: Flags [S], seq 273466665, win 64240, options [mss 1460,sackOK,TS val 3042486860 ecr 0,nop,wscale 7], length 0
+07:41:29.328877 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [S.], seq 4158137761, ack 273466666, win 65160, options [mss 1460,sackOK,TS val 3276432247 ecr 3042486860,nop,wscale 7], length 0
+07:41:29.328897 IP 10.77.8.34.45758 > 10.50.1.20.8080: Flags [.], ack 1, win 502, options [nop,nop,TS val 3042486889 ecr 3276432247], length 0
+07:41:29.328935 IP 10.77.8.34.45758 > 10.50.1.20.8080: Flags [P.], seq 1:103, ack 1, win 502, options [nop,nop,TS val 3042486889 ecr 3276432247], length 102: HTTP: GET /api/trucks/T-118/parcels HTTP/1.1
+07:41:29.361530 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], ack 103, win 509, options [nop,nop,TS val 3276432279 ecr 3042486889], length 0
+07:41:59.306379 IP 10.77.8.34.45758 > 10.50.1.20.8080: Flags [F.], seq 103, ack 1, win 502, options [nop,nop,TS val 3042516866 ecr 3276432279], length 0
+07:41:59.383879 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], ack 104, win 509, options [nop,nop,TS val 3276462299 ecr 3042516866], length 0
+'''
+
+[[evidence]]
+id = "capture-server"
+title = "The same connection, captured on the server"
+command = "ssh tms-1 tcpdump -nn -i eth0 host 10.77.8.34 and tcp port 8080"
+asks = ["tcpdump on the server", "does the server send the answer", "retransmissions", "capture on tms-1", "compare both ends"]
+role = "key"
+note = "The server does answer, with full packets of 1448 bytes of data. None is ever acknowledged, and it repeats the first one with growing pauses. The small packets of this connection all got through."
+output = '''
+07:41:29.345761 IP 10.77.8.34.45758 > 10.50.1.20.8080: Flags [P.], seq 1:103, ack 1, win 502, options [nop,nop,TS val 3042486889 ecr 3276432247], length 102: HTTP: GET /api/trucks/T-118/parcels HTTP/1.1
+07:41:29.345791 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], ack 103, win 509, options [nop,nop,TS val 3276432279 ecr 3042486889], length 0
+07:41:29.392583 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276432326 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+07:41:29.392588 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [P.], seq 1449:2897, ack 103, win 509, options [nop,nop,TS val 3276432326 ecr 3042486889], length 1448: HTTP
+07:41:29.392607 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 2897:4345, ack 103, win 509, options [nop,nop,TS val 3276432326 ecr 3042486889], length 1448: HTTP
+[... 8 more of the same length ...]
+07:41:29.705376 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276432638 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+07:41:30.174703 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276433108 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+07:41:31.162541 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276434096 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+07:41:33.079872 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276436013 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+07:41:36.854308 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276439787 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+07:41:44.472752 IP 10.50.1.20.8080 > 10.77.8.34.45758: Flags [.], seq 1:1449, ack 103, win 509, options [nop,nop,TS val 3276447406 ecr 3042486889], length 1448: HTTP: HTTP/1.1 200 OK
+'''
+
+[[evidence]]
+id = "other-messages"
+title = "Other messages reaching the server during a hang"
+command = "ssh tms-1 tcpdump -nn -i eth0 icmp"
+asks = ["icmp", "does anything complain", "messages from the gateway", "capture icmp", "capture everything on the server", "fragmentation needed"]
+role = "key"
+note = "The gateway says exactly what is wrong, once for every dropped packet: at most 1420 bytes. tcpdump sees the message because it looks before the firewall. The server's TCP keeps sending 1500, so the message doesn't get that far."
+output = '''
+07:41:29.392598 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:29.392599 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:29.392608 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+[... 8 more ...]
+07:41:29.705411 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:30.174742 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:31.162576 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:33.079911 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:36.854349 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+07:41:44.472795 IP 10.50.1.1 > 10.50.1.20: ICMP 10.77.8.34 unreachable - need to frag (mtu 1420), length 556
+'''
+
+[[evidence]]
+id = "link-quality"
+title = "Loss and throughput of the new link"
+command = "ping -q -c 1000 -i 0.02 10.50.1.20   # from a depot PC; then the network team's iperf3 between the two gateways"
+asks = ["ping", "packet loss", "latency", "speed test", "iperf", "bandwidth", "is the vpn slow", "is the link overloaded"]
+role = "red_herring"
+note = "True, and misleading. A default ping carries 56 bytes, so it only proves that small packets arrive. The speed test runs between the gateways themselves, and they know the tunnel's limit."
+output = '''
+PING 10.50.1.20 (10.50.1.20) 56(84) bytes of data.
+
+--- 10.50.1.20 ping statistics ---
+1000 packets transmitted, 1000 received, 0% packet loss, time 20391ms
+rtt min/avg/max/mdev = 28.417/29.902/34.118/0.611 ms
+
+iperf3 gw-gdynia to gw-dc, 10 seconds
+[ ID] Interval           Transfer     Bitrate         Retr
+[  5]   0.00-10.00  sec   492 MBytes   413 Mbits/sec    0             sender
+[  5]   0.00-10.03  sec   490 MBytes   410 Mbits/sec                  receiver
+'''
+
+[[evidence]]
+id = "ping-options"
+title = "More ping tests, in both directions"
+command = "ping -M do -s <bytes> <address>   # fragmentation forbidden, as for TCP"
+asks = ["ping with large packets", "ping -s 1472", "ping with df set", "path mtu", "tracepath", "test the mtu", "ping from the server to the depot"]
+role = "key"
+note = "1392 bytes plus 28 bytes of headers is 1420, the tunnel's limit. One byte more vanishes. From the depot the sender is told so and adapts. From the server there is only silence. That is a black hole in one direction."
+output = '''
+== tms-1 to a depot PC
+ping -M do -c 4 -s 1392 10.77.8.41
+4 packets transmitted, 4 received, 0% packet loss, time 3005ms
+ping -M do -c 4 -s 1393 10.77.8.41
+4 packets transmitted, 0 received, 100% packet loss, time 3077ms
+
+== the depot PC to tms-1
+ping -M do -c 3 -s 1472 10.50.1.20
+From 10.77.8.1 icmp_seq=1 Frag needed and DF set (mtu = 1420)
+ping: local error: message too long, mtu=1420
+ping: local error: message too long, mtu=1420
+3 packets transmitted, 0 received, +3 errors, 100% packet loss, time 2074ms
+'''
+
+[[evidence]]
+id = "server-firewall"
+title = "Firewall rules on the server"
+command = "ssh tms-1 'ls -l --time-style=long-iso /etc/nftables.conf; nft list ruleset'"
+asks = ["firewall", "iptables", "nftables", "is icmp blocked", "is something blocked on the server", "security rules"]
+role = "key"
+note = "Ping is allowed, so ICMP looks open. The next line drops every other kind of ICMP, including 'need to frag', before the rule for related traffic could let it in. It has been wrong since 2023, and nothing depended on it until Saturday."
+output = '''
+-rwxr-xr-x 1 root root 296 2023-05-11 09:20 /etc/nftables.conf
+table inet filter {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept
+		icmp type { echo-reply, echo-request } accept
+		ip protocol icmp drop
+		ct state established,related accept
+		tcp dport { 22, 8080 } accept
+	}
+}
+'''
+
+[[evidence]]
+id = "gateways"
+title = "Tunnel configuration, before and after Saturday"
+command = "ssh gw-dc 'grep -v Key /etc/wireguard/wg0.conf; iptables -t mangle -S FORWARD'; cat backup/rtr-dc-2025-10-17.cfg | sed -n '/^interface Tunnel8/,/^!/p'"
+asks = ["vpn configuration", "gateway config", "wireguard config", "mtu settings", "old router config", "compare the old and new vpn", "mss clamping"]
+role = "key"
+note = "Both tunnels carry less than 1500 bytes. The old router also rewrote the MSS in every handshake to 1360, so no TCP connection ever tried bigger packets. Nobody carried that line over."
+output = '''
+== gw-dc, since Saturday
+[Interface]
+Address = 10.99.0.1/32
+ListenPort = 51820
+MTU = 1420
+
+[Peer]
+# gw-gdynia
+Endpoint = 198.51.100.7:51820
+AllowedIPs = 10.77.8.0/24, 10.99.0.8/32
+
+-P FORWARD ACCEPT
+
+== rtr-dc, until Saturday
+interface Tunnel8
+ description GDYNIA
+ ip address 10.98.0.29 255.255.255.252
+ ip mtu 1400
+ ip tcp adjust-mss 1360
+ tunnel source GigabitEthernet0/0
+ tunnel destination 198.51.100.7
+ tunnel protection ipsec profile DEPOTS
+!
+'''
+
+[[evidence]]
+id = "other-depot"
+title = "The same list from another depot"
+command = "curl to /api/trucks/T-118/parcels from a PC in the Lodz depot, with tcpdump on tms-1"
+asks = ["do other depots work", "compare with another depot", "test from another site", "is it only gdynia", "test from the data centre"]
+role = "supporting"
+note = "Same server, same list, same size, and it works. The difference is in the first line: this handshake says 'mss 1360', written there by the old router on the way."
+output = '''
+200 30514 bytes  connect=0.024118  total=0.131907
+
+07:52:10.417702 IP 10.77.3.15.51822 > 10.50.1.20.8080: Flags [S], seq 1180932217, win 64240, options [mss 1360,sackOK,TS val 911204417 ecr 0,nop,wscale 7], length 0
+07:52:10.417741 IP 10.50.1.20.8080 > 10.77.3.15.51822: Flags [S.], seq 2907715530, ack 1180932218, win 65160, options [mss 1460,sackOK,TS val 1720033861 ecr 911204417,nop,wscale 7], length 0
+'''
+
+[[evidence]]
+id = "server-health"
+title = "Health of the server and the application"
+command = "ssh tms-1 'uptime; grep -E \"MemTotal|MemAvail\" /proc/meminfo; df -h / | tail -1; systemctl show tms nginx -p Id,NRestarts,ActiveEnterTimestamp'"
+asks = ["server cpu", "server memory", "disk space", "did the server restart", "is the application healthy", "database slow"]
+role = "red_herring"
+note = "Bored, with plenty of memory, and not restarted for weeks. The access log shows the application building the list in under 50 ms."
+output = '''
+ 07:44:50 up 39 days,  2:12,  1 user,  load average: 0.38, 0.41, 0.36
+MemTotal:       32864112 kB
+MemAvailable:   24107840 kB
+/dev/sda2       196G   71G  116G  38% /
+NRestarts=0
+Id=tms.service
+ActiveEnterTimestamp=Thu 2025-09-18 19:04:11 UTC
+
+NRestarts=0
+Id=nginx.service
+ActiveEnterTimestamp=Thu 2025-09-11 05:33:02 UTC
+'''
+
+[[evidence]]
+id = "changes"
+title = "Network team's change record from Saturday"
+command = "cat changes/CHG-0418.md"
+asks = ["what changed", "recent changes", "what happened on saturday", "change log", "how was the vpn tested"]
+role = "supporting"
+note = "Every test on the list passes with small packets or between the gateways. Nobody fetched a large answer from tms-1 through the tunnel."
+output = '''
+CHG-0418  Gdynia: replace IPsec tunnel on rtr-dc with WireGuard (gw-gdynia, gw-dc)
+Sat 18 Oct 2025, 10:00 to 11:30, depot closed
+
+10:05  old tunnel shut down
+10:20  new tunnel up, routes for 10.77.8.0/24 moved to gw-dc
+10:31  ping depot to tms-1: ok, 30 ms, no loss
+10:34  iperf3 gateway to gateway: 413 Mbit/s (old link: 48)
+10:41  login to the transport app from depot: ok
+11:10  done. Other depots to follow in November
+'''
+
+[truth]
+root_cause = "The new tunnel carries packets of at most 1420 bytes, but tms-1 sends 1500. The gateway drops them and tells tms-1 to send smaller ones, and the firewall on tms-1 throws that ICMP message away. So every answer that needs a full-size packet disappears. The old router had hidden this by lowering the MSS in each TCP handshake."
+chain = [
+  "On Saturday the depot's tunnel moved from a router that rewrote the TCP MSS to 1360 to a WireGuard gateway that doesn't rewrite it.",
+  "PC and server now agree on an MSS of 1460. Any answer that fills a packet leaves tms-1 with 1500 bytes, with fragmentation forbidden.",
+  "The tunnel's limit is 1420. The gateway drops the packet and reports 'need to frag (mtu 1420)' to tms-1.",
+  "The firewall on tms-1 accepts ping and drops all other ICMP, so its TCP never learns the limit and repeats the same packets until the client gives up.",
+  "Logins and lookups fit into one small packet and work. Uploads work because the depot's own gateway tells the PCs about the limit, and nothing blocks the message there.",
+  "A PC that has learned the limit from an upload remembers it for ten minutes and announces a smaller MSS in new connections. That is why two lists did load.",
+]
+fixes = [
+  "Clamp the MSS on the gateway for connections in both directions: iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu. Limited to '-o wg0' on gw-dc it doesn't help, because it is the MSS in the PC's SYN that limits what tms-1 sends.",
+  "Fix the firewall on tms-1: accept ICMP destination-unreachable, or move the established,related rule above the ICMP drop. This is the real defect, and other servers probably share it.",
+  "Do both before the other five depots move in November, and add a large download to the test list.",
+]
+bad_fixes = [
+  { fix = "Raise the timeout in the app", why = "the packets never arrive, however long anybody waits. The drivers would stare at the screen four times as long" },
+  { fix = "Buy more bandwidth", why = "the link is fast and loses nothing that fits into it" },
+  { fix = "Allow ping on the server", why = "ping is already allowed. The message that matters is a different type of ICMP" },
+  { fix = "Shorten the lists or compress them", why = "some would fit again, by luck. Every answer above about 1.3 kB still hangs" },
+]
+lesson = "When small things work and big things hang, suspect the path MTU. Never block all ICMP: 'need to frag' is part of how TCP works. And test a link with packets that fill it, in both directions."
+spoilers = ["mtu", "mss", "fragment", "icmp", "black hole", "packet size", "too big", "large packet", "clamp", "small answer", "big answer"]

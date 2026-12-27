@@ -1,0 +1,270 @@
+id = "cannot-reach-an-idle-backend"
+title = "Every evening the shop can't reach a server that is sitting idle"
+category = "network"
+difficulty = "medium"
+tags = ["network", "tcp", "linux", "python", "capacity"]
+
+hints = [
+  "Read the exact error. It is about an address, but not the address of the server you are calling.",
+  "The number of calls that succeed stops growing at a certain point. Which resource on the calling side would run out at a fixed rate?",
+  "A closed connection keeps its local port for 60 seconds. Count the ports, and count how many different destinations they are spread over.",
+]
+
+[ticket]
+from = "Jonas, shop backend"
+body = "Third evening in a row: from about half past five, product pages lose their 'in stock' label because calls to the stock service fail. Later at night it heals by itself. The stock team moved to a huge new server on Tuesday, and it is practically asleep while we can't connect to it."
+
+[impact]
+summary = "Product pages show 'availability unknown', and customers don't order what may not be there."
+sla_minutes = 30
+metrics = [
+  { label = "Failed stock lookups", start = 1620000, per_minute = 27000 },
+  { label = "Orders lost this evening", start = 246, per_minute = 4.1 },
+]
+beats = [
+  { minute = 6, from = "Stock team", text = "Our new server is at 6% CPU. It has 64 cores. It can't be us." },
+  { minute = 14, from = "Jonas, shop backend", text = "It's getting worse by the minute. The busiest time is still ahead, around eight." },
+  { minute = 23, from = "Lena, head of e-commerce", text = "Can't we just let the pages retry until they get an answer? That sounds simple." },
+]
+
+[client]
+persona = "a friendly backend developer who knows the shop's code by heart, has never needed to care about TCP, and says so"
+environment = "Three shop servers, shop-1 to shop-3 (8 vCPUs, 16 GB, Ubuntu 24.04, kernel 6.8, Python 3.12 with requests), call the stock service over plain HTTP, directly and without a proxy or load balancer. Since Tuesday it runs on one large machine, stock-big (10.8.4.20:8080)."
+knows = [
+  "It started on Tuesday evening. It has happened every evening since, from about 17:30 until about 22:00.",
+  "On Tuesday morning the stock service moved from four small, old servers to one big new one. Mornings and afternoons have been fine since then.",
+  "On your side only one line changed for that: the address of the stock service.",
+  "Not every call fails. At half past seven it is about one in four, and it gets worse the busier the shop is.",
+  "Failing calls fail immediately. They don't hang.",
+  "The shop's database and cache work fine the whole time, from the same three servers.",
+  "This week's traffic is the same as last week's, and last week there were no problems.",
+]
+
+[[evidence]]
+id = "shop-log"
+title = "Shop log during the failures"
+command = "ssh shop-1 journalctl -u shop -o cat --since 19:30 | grep -m2 stock"
+asks = ["application logs", "exact error", "shop logs", "show the errors", "stack trace", "what does the client see"]
+role = "key"
+note = "'Cannot assign requested address' comes from shop-1's own kernel: it found no free local port for a new connection. Nothing was sent. A dead or full server would give 'connection refused' or a timeout."
+output = '''
+19:30:00,113 ERROR stock lookup failed sku=PL-20418: HTTPConnectionPool(host='10.8.4.20', port=8080): Max retries exceeded with url: /v1/stock/PL-20418 (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7f3a1c5d7c50>: Failed to establish a new connection: [Errno 99] Cannot assign requested address'))
+19:30:00,121 ERROR stock lookup failed sku=PL-11873: HTTPConnectionPool(host='10.8.4.20', port=8080): Max retries exceeded with url: /v1/stock/PL-11873 (Caused by NewConnectionError('<urllib3.connection.HTTPConnection object at 0x7f3a1c61a6f0>: Failed to establish a new connection: [Errno 99] Cannot assign requested address'))
+'''
+
+[[evidence]]
+id = "rates"
+title = "Stock lookups per second on one shop server"
+command = "sum by (result) (rate(stock_lookups_total{instance=\"shop-1\"}[5m]))   # every 30 minutes, today"
+asks = ["error rate", "requests per second", "traffic", "does it correlate with load", "success rate", "graph of the failures"]
+role = "key"
+note = "Successes stop at 470 per second, whatever the demand. That is a ceiling, not random failure. 28,232 local ports divided by 60 seconds is 470.5."
+output = '''
+TIME    OK/S   FAILED/S
+16:00   371    0
+16:30   402    0
+17:00   436    0
+17:30   470    0
+18:00   470    38
+18:30   470    75
+19:00   470    113
+19:30   470    150
+'''
+
+[[evidence]]
+id = "ss-summary"
+title = "Sockets on a shop server, now"
+command = "ssh shop-1 \"ss -s | head -2; ss -Htan state time-wait | awk '{print \\$4}' | sort | uniq -c | sort -rn | head -4\""
+asks = ["ss -s", "netstat", "how many connections", "open connections", "time wait", "connection states", "count connections by destination"]
+role = "key"
+note = "Over 28,000 closed connections, practically all to one address, each holding on to its local port for 60 seconds. This is normal TCP behaviour on the side that closes first."
+output = '''
+Total: 412
+TCP:   28391 (estab 87, closed 28291, orphaned 0, timewait 28283)
+  28229 10.8.4.20:8080
+     31 10.8.6.5:443
+     14 10.8.6.9:9200
+      9 10.8.0.53:53
+'''
+
+[[evidence]]
+id = "tcp-settings"
+title = "TCP settings of a shop server"
+command = "ssh shop-1 sysctl net.ipv4.ip_local_port_range net.ipv4.tcp_tw_reuse net.ipv4.tcp_fin_timeout net.ipv4.tcp_max_tw_buckets"
+asks = ["sysctl", "port range", "ephemeral ports", "tcp_tw_reuse", "kernel settings", "tcp_fin_timeout"]
+role = "key"
+note = "All defaults. 32768 to 60999 is 28,232 ports, per destination address and port. tcp_tw_reuse = 2 only helps for loopback. TIME-WAIT itself is fixed at 60 seconds in the kernel, and tcp_fin_timeout is about a different state."
+output = '''
+net.ipv4.ip_local_port_range = 32768	60999
+net.ipv4.tcp_tw_reuse = 2
+net.ipv4.tcp_fin_timeout = 60
+net.ipv4.tcp_max_tw_buckets = 65536
+'''
+
+[[evidence]]
+id = "manual-test"
+title = "Connecting by hand, to two servers and from two places"
+command = "for n in $(seq 20); do nc -z -v -w 2 <address> 8080; done 2>&1 | sort | uniq -c   # at 19:32"
+asks = ["curl", "try it by hand", "telnet", "nc", "does it work from another machine", "are the old servers still up", "can you connect to the stock server"]
+role = "key"
+note = "From the same machine at the same moment one destination fails a quarter of the time and another never does. From a laptop the failing one always works. So neither shop-1's network nor stock-big is broken. Only the pair is used up."
+output = '''
+shop-1 to stock-big (10.8.4.20)
+     15 Connection to 10.8.4.20 8080 port [tcp/http-alt] succeeded!
+      5 nc: connect to 10.8.4.20 port 8080 (tcp) failed: Cannot assign requested address
+shop-1 to old stock-1 (10.8.4.11)
+     20 Connection to 10.8.4.11 8080 port [tcp/http-alt] succeeded!
+Jonas' laptop to stock-big (10.8.4.20)
+     20 Connection to 10.8.4.20 8080 port [tcp/http-alt] succeeded!
+'''
+
+[[evidence]]
+id = "stock-health"
+title = "Load and uptime of the new stock server"
+command = "ssh stock-big 'uptime; grep -E \"MemTotal|MemAvail\" /proc/meminfo; systemctl show stock -p NRestarts,ActiveEnterTimestamp; ss -ltn sport = :8080; nstat -az TcpExtListenOverflows'"
+asks = ["is the stock server overloaded", "stock server cpu", "stock server memory", "did the stock service restart", "is it listening", "listen backlog"]
+role = "red_herring"
+note = "Idle, no restarts since the move, an empty queue and not one connection turned away. It answers everything that reaches it."
+output = '''
+ 19:33:12 up 9 days,  5:21,  1 user,  load average: 3.92, 3.88, 3.71
+MemTotal:       527840212 kB
+MemAvailable:   486102944 kB
+NRestarts=0
+ActiveEnterTimestamp=Tue 2025-11-11 10:42:50 UTC
+State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+LISTEN 0      4096         0.0.0.0:8080      0.0.0.0:*
+#kernel
+TcpExtListenOverflows           0                  0.0
+'''
+
+[[evidence]]
+id = "stock-log"
+title = "Stock service's own view"
+command = "ssh stock-big 'tail -n 200000 /var/log/stock/access.log | stock-logstat --by status,client --last 60s'"
+asks = ["stock service logs", "server logs", "errors on the stock server", "does the stock server reject calls", "rate limiting"]
+role = "supporting"
+note = "Every call that arrives succeeds, at 470 per second from each shop server. The failed calls never show up here, so there is nothing for the stock team to see."
+output = '''
+STATUS  CLIENT      REQUESTS/S   P50     P99
+200     10.8.2.21   470          1.6ms   4.1ms
+200     10.8.2.22   470          1.6ms   4.0ms
+200     10.8.2.23   470          1.6ms   4.2ms
+(no other status codes)
+'''
+
+[[evidence]]
+id = "client-code"
+title = "How the shop calls the stock service"
+command = "ssh shop-1 cat /srv/shop/clients/stock.py"
+asks = ["client code", "show the code", "does it reuse connections", "connection pool", "keep-alive", "how are the calls made"]
+role = "key"
+note = "requests.get without a Session opens a new connection for every call and closes it afterwards. The shop closes first, so the waiting ports pile up on the shop's side."
+output = '''
+import random
+import requests
+from shop.settings import STOCK_HOSTS
+
+def in_stock(sku):
+    host = random.choice(STOCK_HOSTS)
+    r = requests.get(f"http://{host}:8080/v1/stock/{sku}", timeout=2)
+    r.raise_for_status()
+    return r.json()["in_stock"] > 0
+'''
+
+[[evidence]]
+id = "changes"
+title = "Last change to the shop's settings"
+command = "git -C shop log -p -1 -- shop/settings.py"
+asks = ["what changed", "recent changes", "git log", "what changed on tuesday", "deploy history", "configuration history"]
+role = "key"
+note = "Four destinations became one. Each destination has its own set of 28,232 ports, so the ceiling fell from 1,882 calls per second to 470. The code had always wasted connections, but until Tuesday it had room to."
+output = '''
+commit e51c0b8
+Author: Jonas
+Date:   Tue Nov 11 10:51:09 2025 +0000
+
+    stock service moved to stock-big
+
+-STOCK_HOSTS = ["10.8.4.11", "10.8.4.12", "10.8.4.13", "10.8.4.14"]
++STOCK_HOSTS = ["10.8.4.20"]
+'''
+
+[[evidence]]
+id = "shop-health"
+title = "CPU, memory and restarts of the shop servers"
+command = "for i in 1 2 3; do ssh shop-$i 'hostname; uptime; grep -E \"MemTotal|MemAvail\" /proc/meminfo; systemctl show shop -p NRestarts'; done"
+asks = ["shop server cpu", "shop server memory", "is the shop restarting", "load", "is the client overloaded"]
+role = "red_herring"
+note = "Busy but healthy, and all three look alike. Adding CPU or memory wouldn't add a single port."
+output = '''
+shop-1
+ 19:34:02 up 62 days,  3:10,  1 user,  load average: 3.41, 3.30, 2.98
+MemTotal:       16372304 kB
+MemAvailable:   10793004 kB
+NRestarts=0
+shop-2
+ 19:34:03 up 62 days,  3:04,  0 users,  load average: 3.38, 3.27, 3.01
+MemTotal:       16372304 kB
+MemAvailable:   10824716 kB
+NRestarts=0
+shop-3
+ 19:34:04 up 62 days,  2:57,  0 users,  load average: 3.45, 3.33, 3.00
+MemTotal:       16372304 kB
+MemAvailable:   10711040 kB
+NRestarts=0
+'''
+
+[[evidence]]
+id = "file-limits"
+title = "Open files of the shop process"
+command = "ssh shop-1 'P=$(systemctl show shop -p MainPID --value); ls /proc/$P/fd | wc -l; grep \"open files\" /proc/$P/limits'"
+asks = ["ulimit", "file descriptors", "too many open files", "open files limit", "lsof"]
+role = "red_herring"
+note = "Far below the limit, and running out of files gives a different error: 'Too many open files', number 24. A socket in TIME-WAIT belongs to no process and uses no file."
+output = '''
+214
+Max open files            65536                65536                files
+'''
+
+[[evidence]]
+id = "network"
+title = "Network path between the shop and the stock server"
+command = "ssh shop-1 'ping -q -c 1000 -i 0.01 10.8.4.20; nstat -z TcpRetransSegs TcpOutSegs; sudo nft list ruleset | wc -l'"
+asks = ["packet loss", "ping", "mtr", "firewall", "retransmits", "network errors", "conntrack"]
+role = "red_herring"
+note = "No loss, hardly any retransmits, and no firewall rules or connection tracking on the machine. The error appears after 0 ms, before a packet could be lost."
+output = '''
+PING 10.8.4.20 (10.8.4.20) 56(84) bytes of data.
+
+--- 10.8.4.20 ping statistics ---
+1000 packets transmitted, 1000 received, 0% packet loss, time 10041ms
+rtt min/avg/max/mdev = 0.121/0.187/0.540/0.034 ms
+#kernel
+TcpOutSegs                      248119             0.0
+TcpRetransSegs                  7                  0.0
+0
+'''
+
+[truth]
+root_cause = "The shop opens a new TCP connection for every stock lookup, and each closed connection blocks its local port for 60 seconds. With 28,232 ports per destination, a shop server can make at most 470 calls per second to one address. Since the stock service moved from four addresses to one, the evening traffic exceeds that."
+chain = [
+  "The client code uses no connection reuse: one lookup, one connection.",
+  "The shop closes each connection first, so the socket stays in TIME-WAIT on the shop server and holds its local port for 60 seconds.",
+  "A local port can be used once per destination address and port. The default range has 28,232 of them, which allows 470 new connections per second and destination.",
+  "With four stock servers that added up to 1,882 per second. On Tuesday the four became one, and the ceiling fell to 470.",
+  "From about 17:30 each shop server needs more than that. The kernel finds no free port and the call fails at once with errno 99, before a packet is sent. At night the traffic drops below 470 again.",
+]
+fixes = [
+  "Reuse connections: a requests.Session with a connection pool, kept for the life of the process. A few dozen connections carry the whole evening.",
+  "For tonight, net.ipv4.tcp_tw_reuse = 1 on the shop servers lets outgoing connections take over a port after one second. It is safe for clients that use TCP timestamps, which is the default.",
+  "Giving stock-big a few more addresses, or widening ip_local_port_range, raises the ceiling. Both buy time and don't remove the cause.",
+  "Watch the number of TIME-WAIT sockets per destination, and alert well before 28,000.",
+]
+bad_fixes = [
+  { fix = "Retry failed lookups", why = "each retry needs a local port too, so it competes for exactly what has run out" },
+  { fix = "Lower tcp_fin_timeout", why = "it is widely recommended and does nothing here. It controls FIN-WAIT-2, not TIME-WAIT" },
+  { fix = "Make the stock server bigger or restart it", why = "it is idle. The calls that fail never leave the shop server" },
+  { fix = "Raise the open files limit", why = "the process has 214 files open. Sockets in TIME-WAIT don't count towards the limit" },
+]
+lesson = "'Cannot assign requested address' means you ran out of local ports, not that the other side is down. Ports are counted per destination, so merging many servers into one address can break clients that never changed."
+spoilers = ["time-wait", "time_wait", "ephemeral", "port exhaustion", "local port", "out of ports", "session", "reuse", "assign requested"]

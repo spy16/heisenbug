@@ -1,0 +1,326 @@
+id = "nobody-new-can-connect"
+title = "Nobody new can get in, and everybody inside is fine"
+category = "linux"
+difficulty = "medium"
+tags = ["linux", "sockets", "python", "services", "capacity"]
+
+hints = [
+  "The number of connected drivers stopped at an oddly exact value. Find out what stands in the way of one more.",
+  "The gateway's own log names what it ran out of. Then check that limit on the running process, not in your shell.",
+  "A login session and a service get their limits from different places. Look at how the gateway has been started since Tuesday.",
+]
+
+[ticket]
+from = "Hanna, driver platform"
+body = "Since about quarter past five, drivers who open the app can't get online. It just hangs on 'connecting'. Drivers who were already online are perfectly fine and get rides as usual. It's Friday evening, so this is the worst possible moment."
+
+[impact]
+summary = "More than half of the drivers can't get online during the Friday evening peak."
+sla_minutes = 20
+metrics = [
+  { label = "Drivers locked out", start = 1387, per_minute = 22 },
+  { label = "Drivers online", start = 1013, per_minute = 0 },
+  { label = "Ride requests with no driver", start = 760, per_minute = 41 },
+]
+beats = [
+  { minute = 5, from = "Driver support", text = "Drivers say that if they keep trying for ages, some of them get in. Is that something we should tell people to do?" },
+  { minute = 10, from = "Milan, city operations", text = "Waiting times in the centre are at 35 minutes. We're losing people to the competition." },
+  { minute = 16, from = "Hanna, driver platform", text = "I can restart the gateway if that helps. It throws everyone out though, so I want to be sure it's worth it." },
+]
+
+[client]
+persona = "a backend developer who wrote most of the gateway, knows the code well and leaves server matters to the platform team"
+environment = "gw-1: one Ubuntu 22.04 server with 8 cores and 16 GB RAM. It runs the driver gateway, a single Python 3.10 asyncio process on port 7000. Every driver app keeps one TCP connection open to it. Sessions are stored in Redis on another host."
+knows = [
+  "At 18:00 last Friday around 2,400 drivers were online at the same time, without any trouble.",
+  "This week's evening peaks were lower, as always from Monday to Thursday: 700 to 950 drivers.",
+  "There was no new version of the gateway in the past two weeks, and no app release either.",
+  "On Tuesday morning Ruben from the platform team changed how the gateway is started, so that it comes back by itself after a crash. Before that, one of you started it with a script from a terminal. The code and the configuration stayed the same.",
+  "Two years ago you had something that looked just like this. Ruben raised a limit to 65,536 back then. You checked it tonight as the gateway user with ulimit -n, and it still says 65536, so it can't be that again.",
+  "You have not restarted anything yet, because that would disconnect the drivers who are still online.",
+]
+
+[[evidence]]
+id = "gateway-log"
+title = "Gateway log"
+command = "journalctl -u gateway -n 12 --no-pager"
+asks = ["gateway logs", "application log", "error log", "journalctl", "what error does it log", "exception"]
+role = "key"
+note = "The process can't accept another connection, because it may not open another file. A socket counts as an open file. The traceback has no source lines, because Python can't even open its own source files to print them."
+output = '''
+Jun 13 18:05:40 gw-1 python3[1284117]: 2025-06-13 18:05:40,117 ERROR asyncio: socket.accept() out of system resource
+Jun 13 18:05:40 gw-1 python3[1284117]: socket: <asyncio.TransportSocket fd=6, family=AddressFamily.AF_INET, type=SocketKind.SOCK_STREAM, proto=6, laddr=('0.0.0.0', 7000)>
+Jun 13 18:05:40 gw-1 python3[1284117]: Traceback (most recent call last):
+Jun 13 18:05:40 gw-1 python3[1284117]:   File "/usr/lib/python3.10/asyncio/selector_events.py", line 159, in _accept_connection
+Jun 13 18:05:40 gw-1 python3[1284117]:   File "/usr/lib/python3.10/socket.py", line 293, in accept
+Jun 13 18:05:40 gw-1 python3[1284117]: OSError: [Errno 24] Too many open files
+Jun 13 18:05:40 gw-1 python3[1284117]: 2025-06-13 18:05:40,117 ERROR asyncio: socket.accept() out of system resource
+Jun 13 18:05:40 gw-1 python3[1284117]: socket: <asyncio.TransportSocket fd=6, family=AddressFamily.AF_INET, type=SocketKind.SOCK_STREAM, proto=6, laddr=('0.0.0.0', 7000)>
+Jun 13 18:05:40 gw-1 python3[1284117]: Traceback (most recent call last):
+Jun 13 18:05:40 gw-1 python3[1284117]:   File "/usr/lib/python3.10/asyncio/selector_events.py", line 159, in _accept_connection
+Jun 13 18:05:40 gw-1 python3[1284117]:   File "/usr/lib/python3.10/socket.py", line 293, in accept
+Jun 13 18:05:40 gw-1 python3[1284117]: OSError: [Errno 24] Too many open files
+'''
+
+[[evidence]]
+id = "proc-limits"
+title = "Limits of the running gateway process"
+command = "cat /proc/1284117/limits"
+asks = ["proc limits", "limits of the process", "max open files of the running process", "prlimit", "check the limit on the pid"]
+role = "key"
+note = "The process that serves the drivers may open 1,024 files, whatever a shell says. The hard limit is far higher, but Python does not raise its own soft limit."
+output = '''
+Limit                     Soft Limit           Hard Limit           Units     
+Max cpu time              unlimited            unlimited            seconds   
+Max file size             unlimited            unlimited            bytes     
+Max data size             unlimited            unlimited            bytes     
+Max stack size            8388608              unlimited            bytes     
+Max core file size        0                    unlimited            bytes     
+Max resident set          unlimited            unlimited            bytes     
+Max processes             63704                63704                processes 
+Max open files            1024                 524288               files     
+Max locked memory         65536                65536                bytes     
+Max address space         unlimited            unlimited            bytes     
+Max file locks            unlimited            unlimited            locks     
+Max pending signals       63704                63704                signals   
+Max msgqueue size         819200               819200               bytes     
+Max nice priority         0                    0                    
+Max realtime priority     0                    0                    
+Max realtime timeout      unlimited            unlimited            us        
+'''
+
+[[evidence]]
+id = "ulimit"
+title = "What a login shell says for the gateway user"
+command = "sudo -iu gateway bash -c 'ulimit -n; ulimit -Hn'"
+asks = ["ulimit", "ulimit -n", "open file limit for the user", "check the limit in the shell"]
+role = "red_herring"
+note = "True for this shell and misleading for the service. ulimit reports the limits of the shell you type it in, which got them at login."
+output = '''
+65536
+65536
+'''
+
+[[evidence]]
+id = "limits-conf"
+title = "Limits configured for users"
+command = "grep -v '^#' /etc/security/limits.conf; grep -rl pam_limits /etc/pam.d"
+asks = ["limits.conf", "/etc/security/limits.conf", "where is 65536 set", "pam limits"]
+role = "red_herring"
+note = "The fix from two years ago is still there. It is applied by PAM, when somebody logs in or uses su, sudo or cron. A systemd service never passes through it."
+output = '''
+gateway          soft    nofile          65536
+gateway          hard    nofile          65536
+
+/etc/pam.d/login
+/etc/pam.d/su
+/etc/pam.d/runuser
+/etc/pam.d/sudo-i
+/etc/pam.d/sshd
+/etc/pam.d/cron
+/etc/pam.d/sudo
+'''
+
+[[evidence]]
+id = "unit"
+title = "How the gateway is started now"
+command = "systemctl cat gateway"
+asks = ["systemd unit", "service file", "how is it started", "systemctl cat", "unit configuration"]
+role = "key"
+note = "No LimitNOFILE. The service gets the systemd default: 1,024 as the soft limit."
+output = '''
+# /etc/systemd/system/gateway.service
+[Unit]
+Description=Driver gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=gateway
+ExecStart=/usr/bin/python3 /opt/gateway/gateway.py --config /etc/gateway/gateway.toml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes in the platform team's repository"
+command = "git -C /srv/platform log -p -1 -- hosts/gw-1"
+asks = ["what changed", "recent changes", "git log", "how was it started before", "what did Ruben change", "deploy history"]
+role = "supporting"
+note = "The old script went through 'su -', which counts as a login and applies limits.conf. The new service does not. Nobody noticed from Tuesday to Thursday, because fewer than 1,013 drivers were online."
+output = '''
+commit 41c7d0e
+Author: ruben
+Date:   Tue Jun 10 06:09:51 2025 +0000
+
+    gw-1: run the gateway as a proper service, drop start script
+
+--- a/hosts/gw-1/start-gateway.sh
++++ /dev/null
+-#!/bin/sh
+-su - gateway -c 'nohup /usr/bin/python3 /opt/gateway/gateway.py --config /etc/gateway/gateway.toml >> /var/log/gateway.log 2>&1 &'
+--- /dev/null
++++ b/hosts/gw-1/gateway.service
++[Unit]
++Description=Driver gateway
++After=network-online.target
++Wants=network-online.target
++
++[Service]
++User=gateway
++ExecStart=/usr/bin/python3 /opt/gateway/gateway.py --config /etc/gateway/gateway.toml
++Restart=always
++RestartSec=2
++
++[Install]
++WantedBy=multi-user.target
+'''
+
+[[evidence]]
+id = "open-files"
+title = "What the gateway has open"
+command = "ls /proc/1284117/fd | wc -l; lsof -nP -a -p 1284117 -d 0-65535 | awk 'NR>1 {print $5}' | sort | uniq -c; ss -Htnp | grep pid=1284117 | awk '{print $1, $4}' | sed 's/ .*:7000/ driver/; s/ 10.*/ redis/' | sort | uniq -c"
+asks = ["lsof", "how many files are open", "file descriptor count", "is there a leak", "count open connections", "ls /proc/pid/fd"]
+role = "supporting"
+note = "Exactly 1,024. Nearly all of them are live driver connections: 1,013 drivers, 4 to Redis, 7 for the process itself. It is not a leak, every one is in use."
+output = '''
+1024
+
+      1 CHR
+   1018 IPv4
+      1 a_inode
+      4 unix
+
+   1013 ESTAB driver
+      4 ESTAB redis
+'''
+
+[[evidence]]
+id = "drivers-online"
+title = "Drivers online this afternoon"
+command = "journalctl -u gateway --since 15:55 -o cat | grep stats | awk 'NR % 2'"
+asks = ["connected drivers over time", "connection count graph", "metrics", "when did it start", "traffic"]
+role = "supporting"
+note = "Growing faster and faster, as on every Friday, until it hits 1,013 and stays there to the last driver. Load problems wobble. A flat line is a limit."
+output = '''
+2025-06-13 16:00:00,003 INFO gateway: stats drivers=214 redis=ok
+2025-06-13 16:20:00,002 INFO gateway: stats drivers=338 redis=ok
+2025-06-13 16:40:00,004 INFO gateway: stats drivers=521 redis=ok
+2025-06-13 17:00:00,003 INFO gateway: stats drivers=742 redis=ok
+2025-06-13 17:20:00,002 INFO gateway: stats drivers=1013 redis=ok
+2025-06-13 17:40:00,003 INFO gateway: stats drivers=1013 redis=ok
+2025-06-13 18:00:00,002 INFO gateway: stats drivers=1013 redis=ok
+'''
+
+[[evidence]]
+id = "listen-queue"
+title = "Port 7000 and its connections by state"
+command = "ss -ltn 'sport = :7000'; ss -Htan 'sport = :7000' | awk '{print $1}' | sort | uniq -c"
+asks = ["ss", "netstat", "is the port listening", "listen queue", "connection states", "backlog", "close-wait"]
+role = "supporting"
+note = "101 connections wait in a queue made for 100: the kernel took them, and the gateway never picks them up. They are the 24 established ones above 1,013 plus 77 in CLOSE-WAIT, which are phones that gave up while waiting. Further attempts are dropped."
+output = '''
+State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+LISTEN 101    100          0.0.0.0:7000      0.0.0.0:*
+
+     77 CLOSE-WAIT
+   1037 ESTAB
+      1 LISTEN
+'''
+
+[[evidence]]
+id = "outside"
+title = "Connecting from outside"
+command = "nc -v -w 10 gw-1.example.com 7000"
+asks = ["try to connect", "telnet to the port", "reproduce it", "what does the app see", "firewall", "nc"]
+role = "supporting"
+note = "What a driver's phone sees: no refusal, just silence. A firewall would look the same from here, but the 1,013 working connections and the full queue on the server say otherwise."
+output = '''
+nc: connect to gw-1.example.com (203.0.113.40) port 7000 (tcp) timed out: Operation now in progress
+'''
+
+[[evidence]]
+id = "status"
+title = "Gateway process, CPU and memory"
+command = "systemctl status gateway -n 0 --no-pager; free -m; uptime"
+asks = ["is it running", "is it restarting", "cpu usage", "memory usage", "systemctl status", "is the server overloaded"]
+role = "red_herring"
+note = "One process, running since Tuesday, with lots of CPU and memory to spare. The server is not overloaded, so a bigger one would not help."
+output = '''
+● gateway.service - Driver gateway
+     Loaded: loaded (/etc/systemd/system/gateway.service; enabled; vendor preset: enabled)
+     Active: active (running) since Tue 2025-06-10 06:12:44 UTC; 3 days ago
+   Main PID: 1284117 (python3)
+      Tasks: 5 (limit: 19110)
+     Memory: 214.8M
+        CPU: 3h 11min 52.406s
+     CGroup: /system.slice/gateway.service
+             └─1284117 /usr/bin/python3 /opt/gateway/gateway.py --config /etc/gateway/gateway.toml
+
+               total        used        free      shared  buff/cache   available
+Mem:           15988         921       12430           1        2636       14762
+Swap:              0           0           0
+ 18:06:10 up 94 days,  7:21,  1 user,  load average: 0.21, 0.18, 0.14
+'''
+
+[[evidence]]
+id = "kernel-limits"
+title = "Limits of the whole machine"
+command = "sysctl fs.file-nr fs.nr_open net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max"
+asks = ["sysctl", "file-max", "somaxconn", "conntrack table full", "kernel settings", "system-wide open files"]
+role = "red_herring"
+note = "The machine as a whole has about 3,000 files open and no practical limit. The connection tracking table is almost empty. Nothing to tune here."
+output = '''
+fs.file-nr = 3040	0	9223372036854775807
+fs.nr_open = 1048576
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 1024
+net.netfilter.nf_conntrack_count = 1391
+net.netfilter.nf_conntrack_max = 262144
+'''
+
+[[evidence]]
+id = "app-config"
+title = "Gateway configuration"
+command = "cat /etc/gateway/gateway.toml"
+asks = ["gateway config", "max connections setting", "application limit", "is there a driver limit", "configuration"]
+role = "red_herring"
+note = "The gateway has its own limit, but it is 20,000 and unchanged. The number 1,013 does not come from here."
+output = '''
+[listen]
+address = "0.0.0.0"
+port = 7000
+
+[drivers]
+max_drivers = 20000
+idle_timeout_seconds = 300
+
+[redis]
+address = "10.40.0.12:6379"
+pool_size = 4
+'''
+
+[truth]
+root_cause = "Since Tuesday the gateway runs as a systemd service. It no longer gets the limit of 65,536 open files from limits.conf, which only applies to login sessions, but systemd's default soft limit of 1,024. Each driver needs one open socket, so the gateway is full at 1,013 drivers."
+chain = [
+  "On Tuesday the start script, which went through 'su -' and therefore PAM, was replaced by a systemd unit without LimitNOFILE.",
+  "The process got a soft limit of 1,024 open files. It needs 11 for itself and Redis, which leaves 1,013 for drivers.",
+  "The peaks from Tuesday to Thursday stayed below that. On Friday the count reached 1,013 at about a quarter past five.",
+  "From then on accept() fails with 'Too many open files'. New connections pile up in the listen queue until it is full and the apps time out. Whoever is connected keeps working.",
+]
+fixes = [
+  "Right now, without disconnecting anyone: prlimit --pid 1284117 --nofile=65536:65536. The gateway retries every second and accepts the waiting drivers at once.",
+  "Permanently: set LimitNOFILE=65536 in the unit and run systemctl daemon-reload, so that it applies from the next start.",
+  "Alert on open files as a share of the process's own limit.",
+]
+bad_fixes = [
+  { fix = "Raise the numbers in limits.conf or fs.file-max", why = "neither applies to a systemd service. The machine and the login shell already allow far more than the process gets" },
+  { fix = "Just restart the gateway", why = "it throws out 1,013 working drivers and comes back with the same limit" },
+  { fix = "Shorten the idle timeout to free up connections", why = "the connections are not idle or leaked. They are drivers at work" },
+]
+lesson = "ulimit tells you about your shell, not about the service. Read /proc/<pid>/limits of the running process, and set limits for services in the unit file."
+spoilers = ["limitnofile", "1024", "1,024", "too many open files", "file descriptor", "soft limit", "systemd"]

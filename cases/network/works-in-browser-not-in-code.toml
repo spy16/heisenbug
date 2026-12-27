@@ -1,0 +1,316 @@
+id = "works-in-browser-not-in-code"
+title = "API works in the browser, but partners can't connect"
+category = "network"
+difficulty = "easy"
+tags = ["network", "tls", "https", "nginx", "api"]
+
+hints = [
+  "Reproduce it without a browser first. Browsers quietly work around some server mistakes.",
+  "Look at exactly what the server presents during the handshake, and count.",
+  "The certificate is signed by an issuer that clients don't have. Who is supposed to supply that link?",
+]
+
+[ticket]
+from = "Dana, partner integrations"
+body = "Two partners say our API has been refusing their connections since this morning. I open the same URL in Chrome and it's perfectly fine, padlock and all. They are getting annoyed and I look silly telling them it works for me."
+
+[impact]
+summary = "Partner systems cannot send orders. Orders are queueing on their side."
+sla_minutes = 15
+metrics = [
+  { label = "Orders stuck at partners", start = 860, per_minute = 47 },
+  { label = "Partners affected", start = 2, per_minute = 0.35, limit = 9 },
+]
+beats = [
+  { minute = 4, from = "Dana, partner integrations", text = "A third partner just emailed. They attached a screenshot of a stack trace. I don't speak stack trace." },
+  { minute = 8, from = "Northwind Logistics", text = "Our trucks are loading in 40 minutes without order data. Please advise urgently." },
+  { minute = 12, from = "Dana, partner integrations", text = "They're asking if they can just switch off the security check on their side. Can I say yes?" },
+]
+
+[client]
+persona = "a partner manager who is not technical but is precise about what they saw"
+environment = "api.example.com is served by nginx 1.24 on two load-balanced hosts. TLS ends at nginx. Partners call it from server-side code in Java, Python and Go."
+knows = [
+  "The first complaint came at about 09:30 this morning. It was fine yesterday.",
+  "The website works for you in Chrome on your laptop, and on your colleague's laptop too.",
+  "One partner uses Java and the other uses Python. The error one of them sent contained the words 'unable to get local issuer certificate'.",
+  "The platform team did a routine renewal of something at around 09:00. They said it went well.",
+  "Mobile app users have not complained as far as you know.",
+]
+
+[[evidence]]
+id = "curl"
+title = "Request from a plain Linux server"
+command = "curl -v https://api.example.com/health"
+asks = ["curl the api", "try from the command line", "reproduce the problem", "test from a server"]
+role = "supporting"
+note = "Reproduced outside a browser. The TCP connection works and it fails while checking the certificate."
+output = '''
+* Host api.example.com:443 was resolved.
+* IPv6: (none)
+* IPv4: 203.0.113.20, 203.0.113.21
+*   Trying 203.0.113.20:443...
+* Connected to api.example.com (203.0.113.20) port 443
+* ALPN: curl offers h2,http/1.1
+*  CAfile: /etc/ssl/certs/ca-certificates.crt
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+* TLSv1.3 (IN), TLS handshake, Certificate (11):
+* TLSv1.3 (OUT), TLS alert, unknown CA (560):
+* SSL certificate problem: unable to get local issuer certificate
+curl: (60) SSL certificate problem: unable to get local issuer certificate
+'''
+
+[[evidence]]
+id = "s-client"
+title = "What the server sends during the handshake"
+command = "openssl s_client -connect api.example.com:443 -servername api.example.com -showcerts </dev/null"
+asks = ["openssl s_client", "show the certificate chain", "what certificate does the server send", "inspect the certificate"]
+role = "key"
+note = "Only certificate 0 is sent. Its issuer, R11, is an intermediate that no trust store contains, so clients cannot link it to a root. There should be a second certificate."
+output = '''
+CONNECTED(00000003)
+depth=0 CN = api.example.com
+verify error:num=20:unable to get local issuer certificate
+verify error:num=21:unable to verify the first certificate
+---
+Certificate chain
+ 0 s:CN = api.example.com
+   i:C = US, O = Let's Encrypt, CN = R11
+   a:PKEY: rsaEncryption, 2048 (bit); sigalg: RSA-SHA256
+   v:NotBefore: Jun 12 08:01:44 2025 GMT; NotAfter: Sep 10 08:01:43 2025 GMT
+---
+Verify return code: 21 (unable to verify the first certificate)
+'''
+
+[[evidence]]
+id = "nginx-conf"
+title = "TLS settings in nginx"
+command = "grep -n ssl_ /etc/nginx/sites-enabled/api.conf"
+asks = ["nginx config", "tls config", "which certificate file is used", "check the web server configuration"]
+role = "key"
+note = "ssl_certificate points at cert.pem, which holds only the server's own certificate. nginx needs fullchain.pem here."
+output = '''
+14:    ssl_certificate     /etc/letsencrypt/live/api.example.com/cert.pem;
+15:    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
+16:    ssl_protocols       TLSv1.2 TLSv1.3;
+'''
+
+[[evidence]]
+id = "config-history"
+title = "Recent changes to the nginx config"
+command = "git -C /etc/nginx log -p -1"
+asks = ["what changed", "recent changes", "git log", "what did the renewal change"]
+role = "supporting"
+note = "The renewal moved to a new tool and changed the path by hand. The old bundle contained the full chain."
+output = '''
+commit 7be1f02
+Author: platform-team
+Date:   Thu Jun 12 09:02:31 2025 +0000
+
+    Move api cert to certbot, renew
+
+-    ssl_certificate     /etc/ssl/private/api-bundle-2025.pem;
+-    ssl_certificate_key /etc/ssl/private/api-2025.key;
++    ssl_certificate     /etc/letsencrypt/live/api.example.com/cert.pem;
++    ssl_certificate_key /etc/letsencrypt/live/api.example.com/privkey.pem;
+'''
+
+[[evidence]]
+id = "expiry"
+title = "Validity dates and names"
+command = "echo | openssl s_client -connect api.example.com:443 2>/dev/null | openssl x509 -noout -dates -ext subjectAltName"
+asks = ["is the certificate expired", "check expiry", "does the hostname match", "certificate dates"]
+role = "red_herring"
+note = "The certificate is new and the name matches. Expiry is the usual suspect, but not today."
+output = '''
+notBefore=Jun 12 08:01:44 2025 GMT
+notAfter=Sep 10 08:01:43 2025 GMT
+X509v3 Subject Alternative Name:
+    DNS:api.example.com
+'''
+
+[[evidence]]
+id = "dns"
+title = "DNS lookup"
+command = "dig +short api.example.com"
+asks = ["check dns", "does it resolve to the right place", "dig", "nslookup"]
+role = "red_herring"
+note = "DNS is correct for everyone. Both addresses are ours."
+output = '''
+203.0.113.20
+203.0.113.21
+'''
+
+[[evidence]]
+id = "access-log"
+title = "nginx error log"
+command = "tail -3 /var/log/nginx/error.log"
+asks = ["nginx logs", "server logs", "error log", "firewall blocking", "do requests reach us"]
+role = "supporting"
+note = "Clients reach the server and hang up themselves while checking the certificate. Python says 'unknown ca' and Java says 'certificate unknown' for the same complaint. Nothing is being blocked on our side. This only appears at info level, so many setups never show it."
+output = '''
+2025/06/12 09:31:18 [info] 48115#48115: *88121 SSL_do_handshake() failed (SSL: error:0A000418:SSL routines::tlsv1 alert unknown ca:SSL alert number 48) while SSL handshaking, client: 198.51.100.7, server: 0.0.0.0:443
+2025/06/12 09:31:19 [info] 48115#48115: *88124 SSL_do_handshake() failed (SSL: error:0A000418:SSL routines::tlsv1 alert unknown ca:SSL alert number 48) while SSL handshaking, client: 198.51.100.7, server: 0.0.0.0:443
+2025/06/12 09:31:44 [info] 48115#48115: *88140 SSL_do_handshake() failed (SSL: error:0A000416:SSL routines::sslv3 alert certificate unknown:SSL alert number 46) while SSL handshaking, client: 192.0.2.55, server: 0.0.0.0:443
+'''
+
+[[evidence]]
+id = "partner-errors"
+title = "The full errors the partners sent"
+command = "(attachments from the partners' emails)"
+asks = ["partner's full error", "stack trace", "java stack trace", "python traceback", "what exactly do the partners see", "exact error message"]
+role = "supporting"
+note = "Different languages, one complaint: the certificate cannot be linked to an authority they trust. It isn't a timeout, a refused connection, a name mismatch or an expired certificate."
+output = '''
+--- Partner 1, Java 17 ---
+javax.net.ssl.SSLHandshakeException: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target
+	at java.base/sun.security.ssl.Alert.createSSLException(Alert.java:131)
+	at java.base/sun.security.ssl.TransportContext.fatal(TransportContext.java:383)
+	[...]
+Caused by: sun.security.validator.ValidatorException: PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target
+	[...]
+
+--- Partner 2, Python 3.12 ---
+requests.exceptions.SSLError: HTTPSConnectionPool(host='api.example.com', port=443): Max retries exceeded with url: /v1/orders (Caused by SSLError(SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1000)')))
+
+--- Partner 3, Go (just came in) ---
+Post "https://api.example.com/v1/orders": tls: failed to verify certificate: x509: certificate signed by unknown authority
+'''
+
+[[evidence]]
+id = "nc"
+title = "Plain connection test from outside our network"
+command = "nc -vz api.example.com 443"
+asks = ["telnet", "nc", "netcat", "is the port open", "can they reach us", "connectivity check", "is a firewall blocking them"]
+role = "red_herring"
+note = "The port is open and TCP connects. 'Refusing connections' was the client's wording: the network path is fine, and the failure comes one step later, in TLS."
+output = '''
+Connection to api.example.com (203.0.113.20) 443 port [tcp/https] succeeded!
+'''
+
+[[evidence]]
+id = "browser-cert"
+title = "The certificate as Chrome shows it"
+command = "Chrome: padlock > Connection is secure > Certificate is valid"
+asks = ["what does the browser show", "certificate in chrome", "click the padlock", "certificate viewer", "who issued the certificate"]
+role = "supporting"
+note = "Chrome shows three levels because it shows the path it built, not what the server sent. Compare it with the handshake: the middle one came from somewhere else."
+output = '''
+General
+  Issued To    Common Name (CN)   api.example.com
+  Issued By    Common Name (CN)   R11
+               Organization (O)   Let's Encrypt
+  Validity     Issued On          Thursday, June 12, 2025 at 8:01:44 AM
+               Expires On         Wednesday, September 10, 2025 at 8:01:43 AM
+
+Details > Certificate Hierarchy
+  ISRG Root X1
+    R11
+      api.example.com
+'''
+
+[[evidence]]
+id = "both-hosts"
+title = "The same handshake against each host"
+command = "for ip in 203.0.113.20 203.0.113.21; do echo \"== $ip\"; openssl s_client -connect $ip:443 -servername api.example.com </dev/null 2>/dev/null | grep -E ' [si]:|Verify return'; done"
+asks = ["do both hosts behave the same", "test each server", "is it only one server", "check the second host", "compare the two hosts"]
+role = "supporting"
+note = "Both hosts answer the same way, so this isn't one bad machine behind the load balancer, and both need the fix."
+output = '''
+== 203.0.113.20
+ 0 s:CN = api.example.com
+   i:C = US, O = Let's Encrypt, CN = R11
+Verify return code: 21 (unable to verify the first certificate)
+== 203.0.113.21
+ 0 s:CN = api.example.com
+   i:C = US, O = Let's Encrypt, CN = R11
+Verify return code: 21 (unable to verify the first certificate)
+'''
+
+[[evidence]]
+id = "cert-files"
+title = "Files the renewal left on the server"
+command = "cd /etc/letsencrypt/live/api.example.com && ls -l && grep -c 'BEGIN CERT' *.pem"
+asks = ["list the certificate files", "what is in the letsencrypt directory", "how many certificates are in the file", "check the renewed files", "certbot files"]
+role = "key"
+note = "The right file already exists next to the wrong one. cert.pem holds one certificate and fullchain.pem holds two: the server's own and R11."
+output = '''
+total 4
+-rw-r--r-- 1 root root 692 Jun 12 09:00 README
+lrwxrwxrwx 1 root root  39 Jun 12 09:00 cert.pem -> ../../archive/api.example.com/cert1.pem
+lrwxrwxrwx 1 root root  40 Jun 12 09:00 chain.pem -> ../../archive/api.example.com/chain1.pem
+lrwxrwxrwx 1 root root  44 Jun 12 09:00 fullchain.pem -> ../../archive/api.example.com/fullchain1.pem
+lrwxrwxrwx 1 root root  42 Jun 12 09:00 privkey.pem -> ../../archive/api.example.com/privkey1.pem
+cert.pem:1
+chain.pem:1
+fullchain.pem:2
+privkey.pem:0
+'''
+
+[[evidence]]
+id = "ssl-labs"
+title = "Independent test from the internet"
+command = "SSL Labs server test for api.example.com"
+asks = ["ssl labs", "ssllabs", "external test", "online ssl checker", "test the tls setup"]
+role = "key"
+note = "'Extra download' is what a browser does quietly and most HTTP libraries never do."
+output = '''
+Server           Grade
+203.0.113.20     B
+203.0.113.21     B
+
+This server's certificate chain is incomplete. Grade capped to B.
+
+Certificates provided    1 (1279 bytes)
+Chain issues             Incomplete
+
+Certification paths
+  1  Sent by server    api.example.com
+  2  Extra download    R11
+  3  In trust store    ISRG Root X1   Self-signed
+'''
+
+[[evidence]]
+id = "nginx-status"
+title = "Is nginx healthy"
+command = "systemctl status nginx --no-pager; uptime"
+asks = ["is nginx running", "did nginx restart", "nginx status", "cpu and memory", "is the server overloaded", "server load"]
+role = "red_herring"
+note = "nginx has been up for weeks and picked up the new files with a clean reload. A reload only proves that the certificate and key match, not that clients can verify them."
+output = '''
+● nginx.service - A high performance web server and a reverse proxy server
+     Loaded: loaded (/usr/lib/systemd/system/nginx.service; enabled; preset: enabled)
+     Active: active (running) since Sun 2025-04-27 03:12:40 UTC; 1 month 15 days ago
+       Docs: man:nginx(8)
+    Process: 48112 ExecReload=/usr/sbin/nginx -g daemon on; master_process on; -s reload (code=exited, status=0/SUCCESS)
+   Main PID: 2210 (nginx)
+      Tasks: 5 (limit: 9444)
+     Memory: 21.4M (peak: 38.0M)
+        CPU: 41min 8.220s
+
+Jun 12 09:02:44 web-1 systemd[1]: Reloading nginx.service - A high performance web server and a reverse proxy server...
+Jun 12 09:02:44 web-1 systemd[1]: Reloaded nginx.service - A high performance web server and a reverse proxy server.
+ 09:41:07 up 46 days,  6:29,  1 user,  load average: 0.21, 0.18, 0.17
+'''
+
+[truth]
+root_cause = "After the renewal, nginx serves only the server's own certificate (cert.pem) and not the intermediate certificate. Clients that don't already have the intermediate can't build a chain to a trusted root, so they reject the connection."
+chain = [
+  "The certificate was moved to certbot, and the nginx path was set to cert.pem instead of fullchain.pem.",
+  "nginx now sends the leaf certificate without its R11 intermediate.",
+  "Browsers cope, because they cache or preload intermediates or fetch them. curl, Java, Python and Go generally don't.",
+  "Partner code fails certificate verification and closes the connection.",
+]
+fixes = [
+  "Point ssl_certificate at /etc/letsencrypt/live/api.example.com/fullchain.pem on both hosts, run nginx -t, and reload.",
+  "Add a check that validates the full chain from a non-browser client, for example with openssl s_client or an external probe, and run it after each renewal.",
+]
+bad_fixes = [
+  { fix = "Tell partners to turn off certificate verification", why = "it exposes them to interception and leaves the server broken" },
+  { fix = "Ask partners to install the intermediate themselves", why = "every client would need it, and it breaks again when the issuer rotates" },
+  { fix = "Renew the certificate again", why = "the certificate is fine. The same wrong file would still be served" },
+]
+lesson = "'It works in my browser' proves little about TLS. Test with a strict client, and always serve the full chain."
+spoilers = ["intermediate", "fullchain", "full chain", "incomplete chain", "missing certificate", "cert.pem"]
