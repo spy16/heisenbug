@@ -11,7 +11,7 @@ hints = [
 
 [ticket]
 from = "Yusuf, notifications team"
-body = "Our notification consumers are running and logging work, but the lag only goes up. And customers complain they get the same SMS again and again. We went from 6 to 12 consumers and I think it got worse?"
+body = "Our notification consumers are running and logging work, but the lag only goes up. And customers complain they get the same SMS again and again. We went from 8 to 12 consumers and I think it got worse?"
 
 [impact]
 summary = "Login codes don't arrive, while other messages are sent over and over."
@@ -32,7 +32,7 @@ persona = "an enthusiastic mid-level developer who scaled things up first and is
 environment = "Kafka 3.7, topic notifications with 12 partitions, consumer group notifier (Java client, 12 instances). Each message leads to one HTTP call to an external SMS provider, one after another."
 knows = [
   "The lag began to climb this morning at about 10:00.",
-  "You scaled from 6 to 12 instances at noon. It did not help.",
+  "You scaled from 8 to 12 instances at noon. It did not help.",
   "Nothing was deployed this week. The consumer settings are the defaults, as far as you remember.",
   "The SMS provider's status page says 'degraded performance' since this morning, but messages are still going through.",
   "The volume of incoming messages is normal.",
@@ -249,8 +249,8 @@ notifier-2    1/1     Running   0          9d
 notifier-3    1/1     Running   0          9d
 notifier-4    1/1     Running   0          9d
 notifier-5    1/1     Running   0          9d
-notifier-6    1/1     Running   0          139m
-notifier-7    1/1     Running   0          139m
+notifier-6    1/1     Running   0          9d
+notifier-7    1/1     Running   0          9d
 notifier-8    1/1     Running   0          139m
 notifier-9    1/1     Running   0          139m
 '''
