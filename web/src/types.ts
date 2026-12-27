@@ -25,7 +25,7 @@ export interface Library {
   categories: { id: string; name: string }[];
 }
 
-/** A case file, as built by the heisenbug-cases repo. */
+/** A case file, as built by `cases/build.mjs`. */
 export interface Case {
   id: string;
   title: string;

@@ -1,0 +1,272 @@
+id = "one-in-three-orders-fails"
+title = "One order in three fails with a 'read-only' error"
+category = "network"
+difficulty = "easy"
+tags = ["network", "linux", "postgres", "databases", "failover"]
+
+hints = [
+  "One in three is a suspiciously neat share. What do you have six of?",
+  "Compare a server that fails with one that works. Which database server is each of them talking to?",
+  "dig asks the DNS server. An application asks the operating system, and that looks somewhere else first.",
+]
+
+[ticket]
+from = "Priya, checkout team"
+body = "About one ticket order in three has been failing since last night. The error says something about a read-only transaction. The database team swears the database is fine and accepts writes, and they showed me. Browsing events works. If people click 'buy' again it often goes through."
+
+[impact]
+summary = "A third of all ticket orders fail at the last step."
+sla_minutes = 20
+metrics = [
+  { label = "Failed orders", start = 1240, per_minute = 7 },
+  { label = "Lost ticket sales", prefix = "$", start = 78100, per_minute = 441 },
+]
+beats = [
+  { minute = 4, from = "Support desk", text = "People are buying twice because the first try failed. We now get refund requests on top." },
+  { minute = 9, from = "Database team", text = "We just inserted a row by hand. It works. Can someone please look at the application?" },
+  { minute = 15, from = "Marta, head of sales", text = "The festival presale opens at ten. Someone suggested making both databases writable, to be safe. Do we do that?" },
+]
+
+[client]
+persona = "a pragmatic team lead who knows the application well and leaves servers and databases to others"
+environment = "Checkout (Python 3.11, psycopg 3) runs on six servers, app-1 to app-6 (Debian 12), behind one load balancer. It writes to Postgres 16 through the name orders-db.internal. There are two database servers, db-1 (10.40.2.11) and db-2 (10.40.2.12)."
+knows = [
+  "The first failures came at about 23:10 last night. It was fine all day before that.",
+  "The database team had planned maintenance at 23:00: they moved the database from db-1 to db-2. They say it went exactly to plan and that a test order worked afterwards.",
+  "Your team didn't deploy anything this week.",
+  "You restarted checkout on all six servers at about 08:15 this morning. It changed nothing.",
+  "Browsing events and looking at old orders works for everyone.",
+  "The six servers are supposed to be identical: same image, same version, same settings.",
+  "They have been running since last November. The only drama you remember is a night in March when the company's DNS was down and two colleagues kept the shop alive until morning.",
+]
+
+[[evidence]]
+id = "app-log"
+title = "Checkout log around a failed order"
+command = "ssh app-3 journalctl -u checkout -o cat --since 09:41 | head -7"
+asks = ["application logs", "checkout logs", "exact error", "show the error", "stack trace"]
+role = "supporting"
+note = "Postgres itself refuses the write. That is what a standby says to every INSERT, so the question becomes which server is answering."
+output = '''
+2025-09-17 09:41:12,318 ERROR checkout order=881204 failed
+Traceback (most recent call last):
+  File "/srv/checkout/orders.py", line 88, in create_order
+    cur.execute(INSERT_ORDER, params)
+  File "/srv/checkout/venv/lib/python3.11/site-packages/psycopg/cursor.py", line 737, in execute
+    raise ex.with_traceback(None)
+psycopg.errors.ReadOnlySqlTransaction: cannot execute INSERT in a read-only transaction
+'''
+
+[[evidence]]
+id = "per-server"
+title = "Orders and failures per app server"
+command = "ssh lb-1 'orders-by-backend --since 09:00 --until 09:50'"
+asks = ["which servers fail", "errors per server", "is it only one server", "load balancer logs", "compare the servers", "error rate by host"]
+role = "key"
+note = "Not one in three on every server. Two servers fail every single order and four never fail. A retry works when the load balancer happens to pick one of the four."
+output = '''
+BACKEND   ORDERS   HTTP 201   HTTP 500
+app-1     174      174        0
+app-2     176      176        0
+app-3     176      0          176
+app-4     173      173        0
+app-5     171      0          171
+app-6     175      175        0
+'''
+
+[[evidence]]
+id = "dig"
+title = "DNS answer for the database name"
+command = "for i in 1 2 3 4 5 6; do echo \"app-$i $(ssh app-$i dig +short orders-db.internal)\"; done"
+asks = ["check dns", "dig", "nslookup", "is dns updated", "dns cache", "dns ttl", "does the name resolve correctly"]
+role = "red_herring"
+note = "DNS is right everywhere. But dig talks to the DNS server directly and skips everything else the operating system would consult, so this does not show what the application gets."
+output = '''
+app-1 10.40.2.12
+app-2 10.40.2.12
+app-3 10.40.2.12
+app-4 10.40.2.12
+app-5 10.40.2.12
+app-6 10.40.2.12
+'''
+
+[[evidence]]
+id = "getent"
+title = "Database name looked up the way a program does it"
+command = "for i in 1 2 3 4 5 6; do echo \"app-$i $(ssh app-$i getent hosts orders-db.internal)\"; done"
+asks = ["getent hosts", "what does the application resolve", "resolve the name through the system", "ping the database name", "which address does each server use"]
+role = "key"
+note = "getent goes through the same system lookup as the application. On app-3 and app-5 the name still means db-1, although DNS on the same machines says db-2."
+output = '''
+app-1 10.40.2.12      orders-db.internal
+app-2 10.40.2.12      orders-db.internal
+app-3 10.40.2.11      orders-db.internal
+app-4 10.40.2.12      orders-db.internal
+app-5 10.40.2.11      orders-db.internal
+app-6 10.40.2.12      orders-db.internal
+'''
+
+[[evidence]]
+id = "lookup-config"
+title = "Name lookup configuration on app-1 and app-3"
+command = "for i in 1 3; do ssh app-$i 'hostname; grep ^hosts /etc/nsswitch.conf; cat /etc/resolv.conf; ls -l --time-style=long-iso /etc/hosts; cat /etc/hosts'; done"
+asks = ["cat /etc/hosts", "hosts file", "resolv.conf", "nsswitch.conf", "what is different on app-3", "compare a good and a bad server", "local overrides"]
+role = "key"
+note = "A temporary line from the DNS outage in March was never removed. 'files dns' means that this file wins over DNS. It was harmless for six months, because it said the same as DNS until last night."
+output = '''
+app-1
+hosts:          files dns
+nameserver 10.40.0.53
+-rw-r--r-- 1 root root 184 2024-11-05 10:22 /etc/hosts
+127.0.0.1       localhost
+10.40.1.11      app-1
+[...]
+
+app-3
+hosts:          files dns
+nameserver 10.40.0.53
+-rw-r--r-- 1 root root 278 2025-03-19 02:41 /etc/hosts
+127.0.0.1       localhost
+10.40.1.13      app-3
+[...]
+# TEMP while DNS is down (INC-2291), remove tomorrow - rob
+10.40.2.11      orders-db.internal
+'''
+
+[[evidence]]
+id = "connections"
+title = "Open database connections per app server"
+command = "for i in 1 2 3 4 5 6; do echo \"app-$i $(ssh app-$i \"ss -Htn state established 'dport = :5432'\" | awk '{print $4}' | sort | uniq -c)\"; done"
+asks = ["which database are they connected to", "ss", "netstat", "open connections", "connection pool"]
+role = "key"
+note = "app-3 and app-5 are connected to db-1. They were restarted this morning, so these are new connections to the old place, not leftovers from before the move."
+output = '''
+app-1      10 10.40.2.12:5432
+app-2      10 10.40.2.12:5432
+app-3      10 10.40.2.11:5432
+app-4      10 10.40.2.12:5432
+app-5      10 10.40.2.11:5432
+app-6      10 10.40.2.12:5432
+'''
+
+[[evidence]]
+id = "db-roles"
+title = "Role and write settings of both database servers"
+command = "for h in db-1 db-2; do echo \"$h $(psql -h $h -d orders -Atc \"SELECT pg_is_in_recovery(), current_setting('default_transaction_read_only')\")\"; done   # in recovery | default read-only"
+asks = ["is the database read-only", "which database is the primary", "pg_is_in_recovery", "default_transaction_read_only", "is it a standby", "database status"]
+role = "supporting"
+note = "db-1 is in recovery, so it is a standby and can only be read. db-2 is the primary and accepts writes. Both are exactly what the database team intended."
+output = '''
+db-1 t|off
+db-2 f|off
+'''
+
+[[evidence]]
+id = "replication"
+title = "Replication state on db-2"
+command = "psql -h db-2 -c 'SELECT application_name, client_addr, state, sync_state, replay_lag FROM pg_stat_replication'"
+asks = ["replication lag", "is replication working", "is the standby in sync", "pg_stat_replication"]
+role = "red_herring"
+note = "db-1 follows db-2 without delay. That is why reading works on all six servers, including the two that ask the wrong one."
+output = '''
+ application_name | client_addr |   state   | sync_state |   replay_lag
+------------------+-------------+-----------+------------+-----------------
+ db-1             | 10.40.2.11  | streaming | async      | 00:00:00.001204
+(1 row)
+'''
+
+[[evidence]]
+id = "db-host"
+title = "Load, memory and disk of the new database server"
+command = "ssh db-2 'uptime; grep -E \"MemTotal|MemAvail\" /proc/meminfo; df -h /var/lib/postgresql; findmnt -no OPTIONS /var/lib/postgresql'"
+asks = ["is the database overloaded", "database cpu", "database memory", "disk full", "is the filesystem read-only", "database health"]
+role = "red_herring"
+note = "Plenty of room, hardly any load, and mounted read-write. The word 'read-only' in the error has nothing to do with the disk."
+output = '''
+ 09:48:31 up 211 days,  4:07,  1 user,  load average: 1.12, 1.08, 1.01
+MemTotal:       131841420 kB
+MemAvailable:    84720116 kB
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/nvme1n1p1  1.8T  612G  1.2T  35% /var/lib/postgresql
+rw,noatime,attr2,inode64,logbufs=8,logbsize=32k,noquota
+'''
+
+[[evidence]]
+id = "app-config"
+title = "Database settings of the application on all servers"
+command = "for i in 1 2 3 4 5 6; do echo \"app-$i $(ssh app-$i 'grep DATABASE_URL /etc/checkout/env; md5sum < /etc/checkout/env')\"; done"
+asks = ["application config", "connection string", "database url", "environment variables", "are the settings the same", "which host does the app use"]
+role = "red_herring"
+note = "The files are identical down to the checksum, and they use a name, as they should. The difference is in what that name means on each machine."
+output = '''
+app-1 DATABASE_URL=postgresql://checkout@orders-db.internal:5432/orders
+4be1c07d92aa35f0c3de51b7f0a86e19  -
+app-2 DATABASE_URL=postgresql://checkout@orders-db.internal:5432/orders
+4be1c07d92aa35f0c3de51b7f0a86e19  -
+app-3 DATABASE_URL=postgresql://checkout@orders-db.internal:5432/orders
+4be1c07d92aa35f0c3de51b7f0a86e19  -
+(app-4, app-5 and app-6: the same)
+'''
+
+[[evidence]]
+id = "app-health"
+title = "Uptime, restarts and resources of the app servers"
+command = "for i in 1 2 3 4 5 6; do echo \"app-$i $(ssh app-$i 'systemctl show checkout -p ActiveEnterTimestamp,NRestarts --value | xargs; cut -d\" \" -f1-3 /proc/loadavg')\"; done"
+asks = ["is checkout restarting", "is the app crashing", "app server cpu", "app server memory", "service status", "when was it restarted"]
+role = "red_herring"
+note = "All six were restarted at about 08:15, none has crashed since, and none is busy. So the failures are not left over from connections opened before the move."
+output = '''
+app-1 0 Wed 2025-09-17 08:15:04 UTC
+0.31 0.28 0.27
+app-2 0 Wed 2025-09-17 08:15:31 UTC
+0.29 0.27 0.28
+app-3 0 Wed 2025-09-17 08:15:58 UTC
+0.24 0.25 0.24
+app-4 0 Wed 2025-09-17 08:16:26 UTC
+0.33 0.29 0.28
+app-5 0 Wed 2025-09-17 08:16:52 UTC
+0.22 0.24 0.25
+app-6 0 Wed 2025-09-17 08:17:20 UTC
+0.30 0.30 0.28
+'''
+
+[[evidence]]
+id = "maintenance"
+title = "Database team's notes from last night"
+command = "cat runbooks/2025-09-16-orders-db-switchover.md"
+asks = ["what changed", "recent changes", "what happened at 23:00", "maintenance notes", "what did the database team do", "failover log"]
+role = "supporting"
+note = "A clean switchover. It relied on everyone reaching the database through DNS, and the only test was made from a server where that was true."
+output = '''
+22:58  announced in #ops
+23:01  db-1: clean shutdown
+23:02  db-2: promoted, accepting writes
+23:04  DNS: orders-db.internal 10.40.2.11 -> 10.40.2.12 (TTL 60)
+23:07  db-1: started as standby of db-2, streaming
+23:09  test order from app-1: OK
+23:15  done, no surprises
+'''
+
+[truth]
+root_cause = "app-3 and app-5 have a forgotten line in /etc/hosts that maps orders-db.internal to db-1. It was added by hand during a DNS outage in March. When the database moved to db-2 last night, DNS was updated but these two servers kept going to db-1, which is now a read-only standby, so every order they handle fails."
+chain = [
+  "During the DNS outage in March, somebody wrote the database's address into /etc/hosts on two of the six servers and never removed it.",
+  "The line agreed with DNS for six months, so nobody noticed.",
+  "Last night the primary role moved from db-1 to db-2, and only DNS was changed.",
+  "The system lookup reads /etc/hosts before DNS, so app-3 and app-5 still connect to db-1.",
+  "db-1 is now a standby. It answers reads and refuses every INSERT. With two of six servers affected, a third of the orders fail.",
+]
+fixes = [
+  "Remove the line from /etc/hosts on app-3 and app-5, then restart checkout there so that the pool reconnects. Check with getent hosts, not dig.",
+  "If that takes time, take app-3 and app-5 out of the load balancer first. The other four are healthy.",
+  "Put /etc/hosts under configuration management, so that hand edits are noticed or reverted.",
+  "Let the client insist on a primary: list both servers in the connection string with target_session_attrs=read-write. A server in the wrong place then fails to connect, loudly.",
+]
+bad_fixes = [
+  { fix = "Promote db-1 so that it accepts writes too", why = "two primaries take different orders, and merging them again afterwards is far worse than the outage" },
+  { fix = "Point DNS back to db-1", why = "db-1 is the standby now, so all six servers would fail instead of two" },
+  { fix = "Flush DNS caches or lower the TTL", why = "DNS already gives the right answer. These two servers never ask it" },
+  { fix = "Restart checkout again", why = "it looks the name up again, in the same file, and gets the same address" },
+]
+lesson = "dig tells you what DNS says, and getent tells you what your program gets. When some machines disagree with the rest, compare what the name means on each one."
+spoilers = ["/etc/hosts", "hosts file", "hosts entry", "pinned", "hard-coded", "hardcoded", "override", "wrong database", "getent"]

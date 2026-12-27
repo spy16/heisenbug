@@ -1,0 +1,323 @@
+id = "load-411-and-idle"
+title = "The load average is 411 and the server is doing nothing"
+category = "linux"
+difficulty = "hard"
+tags = ["linux", "load", "email", "monitoring", "login"]
+
+hints = [
+  "Load doesn't only count processes that want the CPU. Find out which other processes are counted, and list them.",
+  "They are all the same command, started a minute apart. Ask the kernel what one of them is waiting for.",
+  "One of the mounted filesystems isn't on this machine. Look at what happened to the other end at 02:47.",
+]
+
+[ticket]
+from = "Emeka, accounts team"
+body = "Nobody gets login codes by email any more. Our mail server refuses every connection. I looked at it and it has a load average of 411 on eight cores, but top says it's 99% idle. I can't find a single process that's doing anything. What am I supposed to kill?"
+
+[impact]
+summary = "Customers who log in with a code sent by email are locked out."
+sla_minutes = 30
+metrics = [
+  { label = "Login codes not delivered", start = 2650, per_minute = 14 },
+  { label = "Load average", start = 411, per_minute = 1 },
+  { label = "Support tickets", start = 187, per_minute = 3.5 },
+]
+beats = [
+  { minute = 6, from = "Support desk", text = "People ask if they've been hacked, because the login code never arrives. What do we tell them?" },
+  { minute = 14, from = "Petra, cloud operations", text = "A load of 400 on 8 cores? I can move it to a 32-core machine in ten minutes. Shall I?" },
+  { minute = 23, from = "Emeka, accounts team", text = "I'm very close to just rebooting it. Is there a reason not to?" },
+]
+
+[client]
+persona = "an application developer who has admin rights on the mail server because nobody else wanted it, and who is honest about what he doesn't know"
+environment = "mail-1: Ubuntu 22.04 VM, 8 vCPU, 16 GB RAM. sendmail 8.15.2 accepts mail from the application servers on port 25 and delivers it to customers. Monitoring agent on the host. It has been running quietly for years."
+knows = [
+  "According to the application's log, the first login code failed at 04:23 this morning. It was still accepting mail before that.",
+  "The error in the application is 'Connection refused' when it connects to mail-1 on port 25.",
+  "Nobody changed anything on mail-1. The last person to log in before today was you, in April.",
+  "The monitoring graph shows the load going up in a perfectly straight line since shortly before three in the morning.",
+  "The storage team switched off some old equipment last night, at about a quarter to three. Their announcement was about the shares of legal, finance and HR. You didn't think it had anything to do with mail.",
+  "Years ago old mail was moved away to some archive to save space. You don't think anybody has looked at it since.",
+  "One of your terminals froze while you were looking around on the server this morning. You closed it and opened a new one.",
+]
+
+[[evidence]]
+id = "top"
+title = "CPU, load and memory"
+command = "top -b -n 1 | head -12"
+asks = ["top", "cpu usage", "load average", "htop", "uptime", "what is using the cpu", "io wait", "memory"]
+role = "supporting"
+note = "99.6% idle and no I/O wait. The three load values rise by about one per minute (397, 407, 411), so something is added steadily. On Linux the load also counts processes in uninterruptible sleep, and those use no CPU."
+output = '''
+top - 09:38:31 up 211 days,  5:03,  1 user,  load average: 410.94, 406.95, 396.97
+Tasks: 1449 total,   1 running, 1448 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.2 us,  0.2 sy,  0.0 ni, 99.6 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+MiB Mem :  15988.4 total,   9120.7 free,   2204.9 used,   4662.8 buff/cache
+MiB Swap:      0.0 total,      0.0 free,      0.0 used.  13391.2 avail Mem
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+ 944911 root      20   0   11912   4868   3292 R   6.2   0.0   0:00.02 top
+      1 root      20   0  168208  11904   7988 S   0.0   0.1   9:12.40 systemd
+      2 root      20   0       0      0      0 S   0.0   0.0   0:03.87 kthreadd
+      3 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 rcu_gp
+      4 root       0 -20       0      0      0 I   0.0   0.0   0:00.00 rcu_par+
+'''
+
+[[evidence]]
+id = "blocked"
+title = "Processes that count towards the load"
+command = "ps -eo pid,stat,wchan:22,lstart,cmd | grep ' D ' > /tmp/d; wc -l < /tmp/d; head -5 /tmp/d; echo ...; tail -3 /tmp/d"
+asks = ["ps aux", "processes in D state", "uninterruptible sleep", "list the processes", "what is blocked", "which processes cause the load", "ps"]
+role = "key"
+note = "412 processes in uninterruptible sleep (state D): 411 times df, one for each minute since 02:48, and one kernel thread. That is the load. All of them wait in a function that starts with rpc, so for an answer over the network."
+output = '''
+412
+ 937214 D    rpc_wait_bit_killable  Thu Jun 12 02:48:01 2025 df -P
+ 937232 D    rpc_wait_bit_killable  Thu Jun 12 02:49:01 2025 df -P
+ 937251 D    rpc_wait_bit_killable  Thu Jun 12 02:50:01 2025 df -P
+ 937270 D    rpc_wait_bit_killable  Thu Jun 12 02:51:01 2025 df -P
+ 937274 D    rpc_wait_bit_killable  Thu Jun 12 02:51:02 2025 [10.30.0.9-manag]
+...
+ 944850 D    rpc_wait_bit_killable  Thu Jun 12 09:36:01 2025 df -P
+ 944868 D    rpc_wait_bit_killable  Thu Jun 12 09:37:01 2025 df -P
+ 944887 D    rpc_wait_bit_killable  Thu Jun 12 09:38:01 2025 df -P
+'''
+
+[[evidence]]
+id = "stack"
+title = "What one of these processes is waiting for"
+command = "cat /proc/937214/stack"
+asks = ["kernel stack", "strace the process", "what is it stuck on", "wchan", "/proc/pid/stack", "gdb"]
+role = "key"
+note = "Read from the bottom: the process asks for information about a file, which turns into an NFS request, which waits for a reply. strace would show nothing, because the process never comes back from this one system call."
+output = '''
+[<0>] rpc_wait_bit_killable+0x25/0xb0 [sunrpc]
+[<0>] __rpc_execute+0x12c/0x4b0 [sunrpc]
+[<0>] rpc_execute+0xe9/0x110 [sunrpc]
+[<0>] rpc_run_task+0x14b/0x190 [sunrpc]
+[<0>] nfs4_do_call_sync+0x6c/0xb0 [nfsv4]
+[<0>] _nfs4_proc_getattr+0x138/0x170 [nfsv4]
+[<0>] nfs4_proc_getattr+0x75/0x110 [nfsv4]
+[<0>] __nfs_revalidate_inode+0xc4/0x2d0 [nfs]
+[<0>] nfs_getattr+0x15b/0x3f0 [nfs]
+[<0>] vfs_getattr_nosec+0xbe/0xe0
+[<0>] vfs_statx+0x9d/0x130
+[<0>] __do_sys_newfstatat+0x3e/0x80
+[<0>] __x64_sys_newfstatat+0x1c/0x30
+[<0>] do_syscall_64+0x5c/0xc0
+[<0>] entry_SYSCALL_64_after_hwframe+0x62/0xcc
+'''
+
+[[evidence]]
+id = "maillog"
+title = "Mail server log"
+command = "grep -m 4 -B 2 rejecting /var/log/mail.log; echo ...; tail -2 /var/log/mail.log"
+asks = ["mail log", "sendmail log", "why does it refuse connections", "maillog", "email errors", "sendmail logs"]
+role = "key"
+note = "sendmail refuses mail on purpose. It protects itself when the load average gets too high, and it can't tell that this load is not work. It started at 04:23, when the load reached 96."
+output = '''
+Jun 12 04:22:49 mail-1 sm-mta[938990]: 55C4Mnbs938990: from=<no-reply@shop.example>, size=2143, class=0, nrcpts=1, msgid=<8d1f0c@app-2.shop.internal>, proto=ESMTP, daemon=MTA-v4, relay=app-2.shop.internal [10.50.3.12]
+Jun 12 04:22:49 mail-1 sm-mta[938990]: 55C4Mnbs938990: to=<j.moreau@mail.example>, delay=00:00:00, mailer=esmtp, pri=32143, stat=queued
+Jun 12 04:23:07 mail-1 sm-mta[1143]: rejecting connections on daemon MTA-v4: load average: 96
+Jun 12 04:23:07 mail-1 sm-mta[1143]: rejecting connections on daemon MSP-v4: load average: 96
+Jun 12 04:23:22 mail-1 sm-mta[1143]: rejecting connections on daemon MTA-v4: load average: 96
+Jun 12 04:23:22 mail-1 sm-mta[1143]: rejecting connections on daemon MSP-v4: load average: 96
+...
+Jun 12 09:38:22 mail-1 sm-mta[1143]: rejecting connections on daemon MTA-v4: load average: 411
+Jun 12 09:38:22 mail-1 sm-mta[1143]: rejecting connections on daemon MSP-v4: load average: 411
+'''
+
+[[evidence]]
+id = "kernel-log"
+title = "Kernel messages"
+command = "journalctl -k --since 00:00 --no-pager > /tmp/k; head -4 /tmp/k; echo ...; tail -4 /tmp/k"
+asks = ["dmesg", "kernel log", "hardware errors", "journalctl -k", "disk errors", "system log"]
+role = "key"
+note = "mail-1 talks to an NFS server at 10.30.0.9, and it stopped answering. The first message comes three minutes after the first stuck process, because the kernel waits that long before it complains. There are no disk errors."
+output = '''
+Jun 12 02:51:02 mail-1 kernel: nfs: server 10.30.0.9 not responding, still trying
+Jun 12 02:51:02 mail-1 kernel: nfs: server 10.30.0.9 not responding, timed out
+Jun 12 02:52:01 mail-1 kernel: nfs: server 10.30.0.9 not responding, still trying
+Jun 12 02:53:01 mail-1 kernel: nfs: server 10.30.0.9 not responding, still trying
+...
+Jun 12 09:36:01 mail-1 kernel: nfs: server 10.30.0.9 not responding, still trying
+Jun 12 09:36:02 mail-1 kernel: nfs: server 10.30.0.9 not responding, timed out
+Jun 12 09:37:01 mail-1 kernel: nfs: server 10.30.0.9 not responding, still trying
+Jun 12 09:38:01 mail-1 kernel: nfs: server 10.30.0.9 not responding, still trying
+'''
+
+[[evidence]]
+id = "df"
+title = "Disk space"
+command = "timeout 10 df -h; echo \"exit code $?\"; df -h /"
+asks = ["df", "disk space", "is the disk full", "lsof", "du"]
+role = "supporting"
+note = "df without arguments never finishes. timeout had to end it after 10 seconds (exit code 124). df for the root filesystem alone answers at once, so the local disk is fine and one of the other mounts is not. lsof hangs in the same way."
+output = '''
+exit code 124
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        78G   21G   57G  28% /
+'''
+
+[[evidence]]
+id = "mounts"
+title = "Mounted filesystems"
+command = "grep -E ' (ext4|xfs|nfs4?|cifs) ' /proc/mounts; grep -v '^#' /etc/fstab"
+asks = ["mount", "fstab", "nfs mounts", "mount options", "/proc/mounts", "network filesystems"]
+role = "supporting"
+note = "The mail archive is on 10.30.0.9, mounted with the default option 'hard', which means retry forever. That protects data, but anything that touches the mount now waits forever."
+output = '''
+/dev/vda1 / ext4 rw,relatime,discard,errors=remount-ro 0 0
+10.30.0.9:/export/mail-archive /mnt/archive nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,clientaddr=10.30.4.21,local_lock=none,addr=10.30.0.9 0 0
+
+LABEL=cloudimg-rootfs          /             ext4  discard,errors=remount-ro  0 1
+10.30.0.9:/export/mail-archive /mnt/archive  nfs4  defaults,_netdev           0 0
+'''
+
+[[evidence]]
+id = "every-minute"
+title = "What runs every minute"
+command = "cat /etc/cron.d/disk-report /usr/local/bin/disk-report"
+asks = ["cron jobs", "what starts df", "crontab", "scheduled jobs", "monitoring script", "who runs df"]
+role = "supporting"
+note = "The monitoring starts a df every minute and never checks whether the last one has finished. That is where the straight line comes from. The script isn't the cause, but it turned one dead mount into a load of 411."
+output = '''
+# disk usage for the monitoring dashboard
+* * * * * root /usr/local/bin/disk-report
+
+#!/bin/sh
+df -P > /var/lib/monitoring/df.tmp && mv /var/lib/monitoring/df.tmp /var/lib/monitoring/df.txt
+'''
+
+[[evidence]]
+id = "sendmail-limits"
+title = "Load settings of the mail server"
+command = "grep -B 1 -E 'O (QueueLA|RefuseLA)' /etc/mail/sendmail.cf; nproc"
+asks = ["sendmail config", "sendmail.cf", "refuse load average", "why 96", "mail server settings"]
+role = "supporting"
+note = "Both are commented out, so the built-in defaults apply. sendmail multiplies them by the number of CPUs: with 8 it starts to hold back deliveries at a load of 64 and refuses connections from 96. More CPUs would only move the line."
+output = '''
+# load average at which we just queue messages
+#O QueueLA=8
+--
+# load average at which we refuse connections
+#O RefuseLA=12
+8
+'''
+
+[[evidence]]
+id = "port-25"
+title = "Connecting to the mail server"
+command = "nc -v -w 5 mail-1 25   # on app-2, then on mail-1:  ss -ltnp; ps -eo pid,stat,cmd | grep [s]endmail"
+asks = ["is port 25 open", "is sendmail running", "telnet mail-1 25", "netstat", "listening ports", "exact error", "firewall", "systemctl status sendmail"]
+role = "supporting"
+note = "sendmail runs, but it has closed its port, and its process title says why. A restart would open the port for a moment and close it again."
+output = '''
+nc: connect to mail-1 (10.30.4.21) port 25 (tcp) failed: Connection refused
+
+State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+LISTEN 0      128          0.0.0.0:22        0.0.0.0:*    users:(("sshd",pid=871,fd=3))
+LISTEN 0      4096   127.0.0.53%lo:53        0.0.0.0:*    users:(("systemd-resolve",pid=644,fd=14))
+LISTEN 0      128             [::]:22           [::]:*    users:(("sshd",pid=871,fd=4))
+
+   1143 Ss   sendmail: MTA: rejecting connections on daemon MSP-v4: load average: 411
+'''
+
+[[evidence]]
+id = "archive-host"
+title = "Can mail-1 reach the machines it depends on"
+command = "for h in 10.30.4.1 10.30.0.9; do ping -q -c 3 $h; done; nc -v -w 5 10.30.0.9 2049"
+asks = ["ping", "is the nfs server up", "ping 10.30.0.9", "network connection", "showmount", "is the network ok"]
+role = "supporting"
+note = "The network is fine: the gateway answers. 10.30.0.9 doesn't, neither to a ping nor on the NFS port. It is not slow, it is gone."
+output = '''
+PING 10.30.4.1 (10.30.4.1) 56(84) bytes of data.
+
+--- 10.30.4.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2031ms
+rtt min/avg/max/mdev = 0.291/0.318/0.357/0.028 ms
+PING 10.30.0.9 (10.30.0.9) 56(84) bytes of data.
+
+--- 10.30.0.9 ping statistics ---
+3 packets transmitted, 0 received, 100% packet loss, time 2046ms
+
+nc: connect to 10.30.0.9 port 2049 (tcp) timed out: Operation now in progress
+'''
+
+[[evidence]]
+id = "local-disk"
+title = "Local disk and swap activity"
+command = "vmstat 1 3; iostat -xm 1 1 vda"
+asks = ["iostat", "vmstat", "is the disk slow", "disk io", "swapping"]
+role = "red_herring"
+note = "The usual reason for a high load on an idle CPU is a slow disk. Not here: vda does nothing, there is no I/O wait, and vmstat counts no blocked processes, because waiting for the network is not counted as I/O."
+output = '''
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd    free   buff   cache   si   so    bi    bo   in   cs us sy id wa st
+ 0  0      0 9339596 301220 4473488    0    0     0    11  212  390  0  0 100  0  0
+ 0  0      0 9339596 301220 4473488    0    0     0     0  188  341  0  0 100  0  0
+ 0  0      0 9339344 301220 4473492    0    0     0    24  231  402  0  0 99  0  0
+
+Device            r/s     w/s     rMB/s     wMB/s   r_await   w_await  aqu-sz  %util
+vda              0.00    3.00      0.00      0.02      0.00      0.67    0.00   0.20
+'''
+
+[[evidence]]
+id = "mail-volume"
+title = "Mail queue and accepted mails per hour"
+command = "mailq | tail -1; grep 'from=<' /var/log/mail.log | grep 'Jun 12' | cut -c1-9 | uniq -c"
+asks = ["mail queue", "mailq", "is it spam", "are we being flooded", "how much mail comes in", "stuck emails"]
+role = "red_herring"
+note = "No flood. The night was normal, about four mails a minute, until the door closed at 04:23. The 62 waiting mails came in during the last quarter of an hour before that, when the load was already too high for delivery."
+output = '''
+		Total requests: 62
+    268 Jun 12 00
+    241 Jun 12 01
+    236 Jun 12 02
+    252 Jun 12 03
+    101 Jun 12 04
+'''
+
+[[evidence]]
+id = "changes"
+title = "Recent changes on mail-1 and in the data centre"
+command = "grep Start-Date /var/log/apt/history.log | tail -1; last -n 3; storage team announcement"
+asks = ["what changed", "recent changes", "what did the storage team do", "maintenance", "who logged in", "package updates", "announcement"]
+role = "supporting"
+note = "Nothing changed on mail-1. The machine that was switched off at 02:47 is the one that holds the mail archive, and nobody knew that mail-1 still had it mounted."
+output = '''
+Start-Date: 2025-04-09  10:12:44
+
+emeka    pts/1        10.20.1.44       Thu Jun 12 09:21   still logged in
+emeka    pts/0        10.20.1.44       Thu Jun 12 08:52 - 09:20  (00:28)
+emeka    pts/0        10.20.1.44       Wed Apr  9 10:08 - 10:31  (00:23)
+
+wtmp begins Wed Nov 13 04:35:20 2024
+
+STORAGE MAINTENANCE  Thu 12 June, 02:30 - 03:30 UTC
+nas-old (10.30.0.9) is retired. All shares have been copied to nas-2 (10.30.0.40).
+Known users: legal, finance, HR. They have been moved and informed.
+02:47  nas-old switched off. Done.
+'''
+
+[truth]
+root_cause = "mail-1 still has a mail archive mounted over NFS from a storage server that was switched off at 02:47. A monitoring script runs df every minute, each df waits forever for that server, and each waiting process adds one to the load average. At a load of 96 sendmail refused all connections to protect a machine that was idle."
+chain = [
+  "The storage team switched off 10.30.0.9 at 02:47, without knowing that mail-1 had /mnt/archive mounted from it.",
+  "The mount is 'hard', so every access waits until the server comes back. df looks at every mounted filesystem and gets stuck.",
+  "The monitoring starts a new df each minute. Processes in uninterruptible sleep count as load, so the load rose by one per minute while the CPU stayed idle.",
+  "At 04:23 the load reached 96, which is sendmail's default limit of 12 for each of the 8 CPUs. It closed port 25, and the applications got 'Connection refused'.",
+]
+fixes = [
+  "Detach the dead mount with umount -l /mnt/archive, then end the stuck processes with pkill -x df. The load falls below 96 after about a minute and a half, and sendmail opens its port again by itself.",
+  "Remove the old line from /etc/fstab, or mount the archive from 10.30.0.40 if anybody still needs it.",
+  "Let the script look at local filesystems only (df -l), with a timeout and a lock, and alert on processes in state D.",
+]
+bad_fixes = [
+  { fix = "Move to a machine with more CPUs", why = "the CPUs are idle. It moves sendmail's limit up, and the load keeps climbing by one a minute" },
+  { fix = "Restart sendmail", why = "it reads the same load average and closes the port again within seconds" },
+  { fix = "Only kill the stuck df processes", why = "mail comes back, but a new df gets stuck every minute, and about an hour and a half later the port closes again" },
+  { fix = "Reboot", why = "it clears the load, but shutdown can hang on the dead mount, boot has to wait for a server that is gone, and nobody has learned why" },
+]
+lesson = "On Linux, load counts processes that are stuck as well as processes that are busy. High load with an idle CPU means: list the processes in state D and ask what they are waiting for."
+spoilers = ["nfs", "hung mount", "stale mount", "dead mount", "network mount", "storage server", "uninterruptible", "d state", "/mnt/archive", "10.30.0.9"]

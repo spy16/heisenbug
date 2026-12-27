@@ -1,0 +1,364 @@
+id = "node-keeps-vanishing"
+title = "One ScyllaDB node keeps vanishing, but only for some peers"
+category = "data"
+difficulty = "hard"
+tags = ["databases", "scylladb", "cassandra", "cluster", "network"]
+hints = [
+  "Ask several nodes the same question. The pattern in who disagrees is the clue.",
+  "The node is healthy, and so is the path for some connections. Follow the packets down below the database.",
+  "The network interface is really two cables acting as one. Check each of them separately.",
+]
+
+[ticket]
+from = "Sanjay, database reliability"
+body = "db-3 keeps dropping out of our Scylla cluster. Some nodes mark it down while others say it's up, and a few minutes later they swap. When I log in to db-3 it's perfectly happy. We restarted it twice and it was fine for a bit, then it began again."
+
+[impact]
+summary = "Quorum reads and writes fail in waves. Shoppers see their basket empty itself."
+sla_minutes = 30
+metrics = [
+  { label = "Failed requests", start = 7400, per_minute = 410 },
+  { label = "Baskets lost", start = 96, per_minute = 5.5 },
+  { label = "Hints waiting for db-3", suffix = " MB", start = 820, per_minute = 37 },
+]
+beats = [
+  { minute = 6, from = "Sanjay, database reliability", text = "db-1 just lost it again. db-2 sees it fine. I swear I'm not making this up." },
+  { minute = 15, from = "Storefront on-call", text = "Error rate jumped again. Can we get db-3 out of the way, or is that dangerous?" },
+  { minute = 24, from = "Sanjay, database reliability", text = "My lead wants me to decommission it and stream to a new node. That's 4 TB. Say something." },
+]
+
+[client]
+persona = "a hands-on database engineer, tired, who trusts data more than opinions"
+environment = "ScyllaDB 6.x, 6 bare-metal nodes (db-1 to db-6) in one data centre, replication factor 3. Each server has two 25 GbE ports in an LACP bond (bond0) to a pair of switches."
+knows = [
+  "It began on Monday evening. Nothing was deployed to the database that day.",
+  "Only db-3 is affected. The other five nodes never lose each other.",
+  "Restarting Scylla on db-3 helps for somewhere between ten minutes and an hour.",
+  "The data centre team did some recabling in that rack on Monday. They said it did not touch your servers.",
+  "Ping to db-3 looks fine whenever you try it.",
+  "All nodes run the same version and the same configuration.",
+]
+
+[[evidence]]
+id = "status"
+title = "Cluster status as seen from three nodes"
+command = "for h in db-1 db-2 db-5; do echo \"== $h\"; ssh $h nodetool status | grep '^[UD]N'; done"
+asks = ["nodetool status", "cluster status", "which nodes see it down", "compare status from different nodes"]
+role = "key"
+note = "At the same moment db-1 and db-5 see db-3 down and db-2 sees it up. A dead or overloaded node would look down to everyone, so the path differs by connection."
+output = '''
+== db-1
+UN  10.6.0.11  3.9 TB  256  ?  r1
+UN  10.6.0.12  4.0 TB  256  ?  r2
+DN  10.6.0.13  3.9 TB  256  ?  r3
+UN  10.6.0.14  4.1 TB  256  ?  r1
+UN  10.6.0.15  3.9 TB  256  ?  r2
+UN  10.6.0.16  4.0 TB  256  ?  r3
+== db-2
+UN  10.6.0.11  3.9 TB  256  ?  r1
+UN  10.6.0.12  4.0 TB  256  ?  r2
+UN  10.6.0.13  3.9 TB  256  ?  r3
+UN  10.6.0.14  4.1 TB  256  ?  r1
+UN  10.6.0.15  3.9 TB  256  ?  r2
+UN  10.6.0.16  4.0 TB  256  ?  r3
+== db-5
+UN  10.6.0.11  3.9 TB  256  ?  r1
+UN  10.6.0.12  4.0 TB  256  ?  r2
+DN  10.6.0.13  3.9 TB  256  ?  r3
+UN  10.6.0.14  4.1 TB  256  ?  r1
+UN  10.6.0.15  3.9 TB  256  ?  r2
+UN  10.6.0.16  4.0 TB  256  ?  r3
+'''
+
+[[evidence]]
+id = "scylla-log"
+title = "Scylla log on db-1"
+command = "ssh db-1 journalctl -u scylla-server --since '13:00' | grep 10.6.0.13"
+asks = ["scylla logs", "gossip logs", "why is it marked down", "database logs"]
+role = "supporting"
+note = "The peer times out, is marked down, and comes back after a reconnect. New connections use new source ports, which matters later."
+output = '''
+13:04:18 [shard 0] gossip - InetAddress 10.6.0.13 is now DOWN, status = NORMAL
+13:04:19 [shard 0] rpc - client 10.6.0.13:7000: client connection dropped: connection timed out
+13:11:52 [shard 0] gossip - InetAddress 10.6.0.13 is now UP, status = NORMAL
+13:26:40 [shard 0] gossip - InetAddress 10.6.0.13 is now DOWN, status = NORMAL
+13:26:41 [shard 0] rpc - client 10.6.0.13:7000: client connection dropped: connection timed out
+'''
+
+[[evidence]]
+id = "db3-load"
+title = "Load and stalls on db-3"
+command = "ssh db-3 'uptime; journalctl -u scylla-server --since 13:00 | grep -c \"Reactor stalled\"'"
+asks = ["is db-3 overloaded", "reactor stalls", "cpu on db-3", "long pauses", "load on the node", "uptime", "did the server reboot"]
+role = "red_herring"
+note = "Overload and reactor stalls are the usual reasons for a flapping Scylla node. There are none here."
+output = '''
+ 13:31:07 up 211 days,  4:02,  1 user,  load average: 9.12, 9.40, 9.38
+0
+'''
+
+[[evidence]]
+id = "ping"
+title = "Ping from db-1 to db-3"
+command = "ssh db-1 ping -c 200 -i 0.05 10.6.0.13"
+asks = ["ping", "packet loss", "is the network ok", "mtr"]
+role = "red_herring"
+note = "All echo requests hash the same way, so ping keeps testing one path. A clean ping says nothing about the other one."
+output = '''
+--- 10.6.0.13 ping statistics ---
+200 packets transmitted, 200 received, 0% packet loss, time 10148ms
+rtt min/avg/max/mdev = 0.081/0.112/0.240/0.021 ms
+'''
+
+[[evidence]]
+id = "retrans"
+title = "TCP connections between db-1 and db-3"
+command = "ssh db-1 ss -tinH dst 10.6.0.13 dport = :7000"
+asks = ["ss -ti", "tcp retransmits", "connection state", "compare connections", "tcp statistics"]
+role = "key"
+note = "Same two hosts at the same time. Some connections are clean and others retransmit heavily, and the only difference is the source port. That suggests per-flow hashing over several links."
+output = '''
+ESTAB 0       0  10.6.0.11:51204  10.6.0.13:7000   cubic rto:201 rtt:0.12/0.03 cwnd:42 bytes_acked:91822014 retrans:0/0
+ESTAB 0  418220  10.6.0.11:51377  10.6.0.13:7000   cubic rto:25728 rtt:0.31/0.2 cwnd:1 bytes_acked:20114 retrans:1/1893 lost:211
+ESTAB 0       0  10.6.0.11:52918  10.6.0.13:7000   cubic rto:201 rtt:0.11/0.02 cwnd:38 bytes_acked:77120933 retrans:0/2
+ESTAB 0  397044  10.6.0.11:53061  10.6.0.13:7000   cubic rto:26112 rtt:0.29/0.2 cwnd:1 bytes_acked:18820 retrans:1/1711 lost:198
+'''
+
+[[evidence]]
+id = "bond"
+title = "Bond status on db-3"
+command = "ssh db-3 cat /proc/net/bonding/bond0"
+asks = ["bonding status", "lacp", "check the bond", "network interfaces on db-3", "is the link up"]
+role = "supporting"
+note = "Both links are up and in the same aggregator, so the bond keeps sending flows over both. Link state only shows there is a signal, not that frames arrive intact."
+output = '''
+Bonding Mode: IEEE 802.3ad Dynamic link aggregation
+Transmit Hash Policy: layer3+4 (1)
+MII Status: up
+MII Polling Interval (ms): 100
+
+Slave Interface: ens1f0
+MII Status: up
+Speed: 25000 Mbps
+Link Failure Count: 0
+Aggregator ID: 1
+
+Slave Interface: ens1f1
+MII Status: up
+Speed: 25000 Mbps
+Link Failure Count: 0
+Aggregator ID: 1
+'''
+
+[[evidence]]
+id = "nic"
+title = "Error counters for each port on db-3"
+command = "ssh db-3 'for i in ens1f0 ens1f1; do echo == $i; ethtool -S $i | egrep \"rx_crc|rx_packets_phy|symbol_err\"; done'"
+asks = ["ethtool", "nic errors", "crc errors", "nic counters by type", "hardware counters", "check the cable"]
+role = "key"
+note = "ens1f1 received 48 million damaged frames and ens1f0 none. A bad cable or optic on that link destroys frames while the link stays up."
+output = '''
+== ens1f0
+     rx_packets_phy: 88120447120
+     rx_crc_errors_phy: 0
+     rx_symbol_err_phy: 0
+== ens1f1
+     rx_packets_phy: 61200419833
+     rx_crc_errors_phy: 48211907
+     rx_symbol_err_phy: 51190442
+'''
+
+[[evidence]]
+id = "clock"
+title = "Clock offset on all nodes"
+command = "for i in 1 2 3 4 5 6; do ssh db-$i chronyc tracking | grep 'System time'; done"
+asks = ["ntp", "clock skew", "time sync", "chrony"]
+role = "red_herring"
+note = "All clocks agree to well under a millisecond."
+output = '''
+System time     : 0.000012044 seconds fast of NTP time
+System time     : 0.000008121 seconds slow of NTP time
+System time     : 0.000010377 seconds fast of NTP time
+System time     : 0.000003018 seconds slow of NTP time
+System time     : 0.000015502 seconds fast of NTP time
+System time     : 0.000009940 seconds slow of NTP time
+'''
+
+[[evidence]]
+id = "nic-stats"
+title = "Interface statistics on db-3"
+command = "ssh db-3 'for n in 1 2; do date +%T; ip -s link show ens1f0; ip -s link show ens1f1; sleep 10; done'"
+asks = ["ip -s link", "ifconfig", "interface errors", "dropped packets on the interface", "rx errors", "network interface statistics"]
+role = "supporting"
+note = "One of the two interfaces counts receive errors and is still adding about 200 a second. The state is UP and nothing is dropped by the kernel, so only the errors column tells."
+output = '''
+13:36:10
+2: ens1f0: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff
+    RX:       bytes     packets   errors dropped  missed   mcast
+    79308402308000 88120447120        0       0       0  604112
+    TX:       bytes     packets   errors dropped carrier collsns
+    81177205913212 90196895459        0       0       0       0
+3: ens1f1: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff permaddr b8:59:9f:2e:41:7d
+    RX:       bytes     packets   errors dropped  missed   mcast
+    55080377849700 61200419833 48211907       0       0  604098
+    TX:       bytes     packets   errors dropped carrier collsns
+    78640118207346 87377909119        0       0       0       0
+13:36:20
+2: ens1f0: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff
+    RX:       bytes     packets   errors dropped  missed   mcast
+    79308442841600 88120492157        0       0       0  604112
+    TX:       bytes     packets   errors dropped carrier collsns
+    81177246106012 90196940118        0       0       0       0
+3: ens1f1: <BROADCAST,MULTICAST,SLAVE,UP,LOWER_UP> mtu 1500 qdisc mq master bond0 state UP mode DEFAULT group default qlen 1000
+    link/ether b8:59:9f:2e:41:7c brd ff:ff:ff:ff:ff:ff permaddr b8:59:9f:2e:41:7d
+    RX:       bytes     packets   errors dropped  missed   mcast
+    55080387606600 61200430674 48213991       0       0  604098
+    TX:       bytes     packets   errors dropped carrier collsns
+    78640157302746 87377952558        0       0       0       0
+'''
+
+[[evidence]]
+id = "port-check"
+title = "Repeated connection test from db-1 to db-3, port 7000"
+command = "ssh db-1 'for i in $(seq 1 12); do nc -zv -w 2 10.6.0.13 7000; done'"
+asks = ["telnet", "nc", "netcat", "can db-1 reach port 7000", "is the port open", "port check", "firewall", "test the connection"]
+role = "supporting"
+note = "Five of twelve attempts fail, in no particular order, so it is not a firewall and not a stopped service. Every attempt has a new source port. A single test would more likely than not have said that all is well."
+output = '''
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+Connection to 10.6.0.13 7000 port [tcp/afs3-fileserver] succeeded!
+nc: connect to 10.6.0.13 port 7000 (tcp) timed out: Operation now in progress
+'''
+
+[[evidence]]
+id = "traceroute"
+title = "Traceroute from db-1 to db-3"
+command = "ssh db-1 traceroute -n 10.6.0.13"
+asks = ["traceroute", "tracepath", "route between the nodes", "how many hops", "is there a router or firewall in between"]
+role = "supporting"
+note = "The nodes are direct neighbours with no router in between. The star is easy to overlook: traceroute uses a different port for each probe, and one of the three got no answer."
+output = '''
+traceroute to 10.6.0.13 (10.6.0.13), 30 hops max, 60 byte packets
+ 1  10.6.0.13  0.142 ms *  0.118 ms
+'''
+
+[[evidence]]
+id = "reactor"
+title = "Reactor utilisation per node"
+command = "avg by (instance) (avg_over_time(scylla_reactor_utilization[1h]))"
+asks = ["reactor utilization", "cpu per node", "are the nodes busy", "is one node hotter", "hot shard", "scylla load metrics"]
+role = "red_herring"
+note = "All nodes have plenty of room. db-3 is slightly less busy than the rest because it misses some of its work, not because it can't keep up."
+output = '''
+{instance="db-1"}   23.9
+{instance="db-2"}   24.2
+{instance="db-3"}   19.8
+{instance="db-4"}   23.4
+{instance="db-5"}   23.6
+{instance="db-6"}   24.0
+'''
+
+[[evidence]]
+id = "requests"
+title = "Request rate and read/write mix"
+command = "sum by (instance) (rate(scylla_cql_reads[1h])) and the same for inserts, updates and deletes, today and one week earlier"
+asks = ["request rate", "read write ratio", "is there more traffic", "queries per second", "traffic spike", "workload change"]
+role = "red_herring"
+note = "The same traffic as a week ago, about three reads for each write, spread evenly. Load did not trigger this."
+output = '''
+          reads/s   writes/s   reads/s 7d ago   writes/s 7d ago
+db-1         1624        539             1611               534
+db-2         1631        542             1608               536
+db-3         1487        491             1619               537
+db-4         1618        536             1604               531
+db-5         1627        540             1615               538
+db-6         1622        538             1612               535
+'''
+
+[[evidence]]
+id = "app-errors"
+title = "Errors in the storefront service"
+command = "kubectl logs -l app=storefront --prefix=false --since=10m | grep basket | tail -3; errors per minute from the same log"
+asks = ["client errors", "application logs", "storefront logs", "what error does the client see", "exact error", "query timeouts", "failed requests over time"]
+role = "supporting"
+note = "Reads need two replicas and got one in time. The peak is just before db-1 marks db-3 as down at 13:26:40. Until then the coordinator keeps waiting for a replica that doesn't answer."
+output = '''
+13:26:38 ERROR basket 7c02e9: ReadTimeoutException: Cassandra timeout during read query at consistency QUORUM (2 responses were required but only 1 replica responded) coordinator=10.6.0.11
+13:26:39 ERROR basket 19ffa4: ReadTimeoutException: Cassandra timeout during read query at consistency QUORUM (2 responses were required but only 1 replica responded) coordinator=10.6.0.11
+13:26:39 ERROR basket 5e8b31: WriteTimeoutException: Cassandra timeout during SIMPLE write query at consistency QUORUM (2 replica were required but only 1 acknowledged the write) coordinator=10.6.0.13
+
+13:22    12
+13:23     9
+13:24    14
+13:25   318
+13:26  2871
+13:27   604
+13:28    41
+13:29    17
+'''
+
+[[evidence]]
+id = "db3-log"
+title = "Scylla log on db-3"
+command = "ssh db-3 journalctl -u scylla-server --since '13:00' | grep -E 'gossip|rpc'"
+asks = ["logs on db-3", "db-3 scylla log", "what does db-3 say", "does db-3 see its peers", "view from db-3", "is scylla crashing on db-3"]
+role = "supporting"
+note = "db-3 runs without a crash and in turn loses sight of some peers, not the same ones at the same time. Both ends blame each other, which is typical when what lies between them is at fault."
+output = '''
+13:09:33 [shard 0] rpc - client 10.6.0.14:7000: client connection dropped: connection timed out
+13:09:34 [shard 0] gossip - InetAddress 10.6.0.14 is now DOWN, status = NORMAL
+13:17:02 [shard 0] gossip - InetAddress 10.6.0.14 is now UP, status = NORMAL
+13:21:48 [shard 0] rpc - client 10.6.0.12:7000: client connection dropped: connection timed out
+13:21:49 [shard 0] gossip - InetAddress 10.6.0.12 is now DOWN, status = NORMAL
+13:24:15 [shard 0] gossip - InetAddress 10.6.0.12 is now UP, status = NORMAL
+'''
+
+[[evidence]]
+id = "work-order"
+title = "Data centre work order from Monday"
+command = "dcops ticket show 20417"
+asks = ["what changed on monday", "data centre work", "recabling", "maintenance", "recent changes", "rack work", "ask the data centre team"]
+role = "supporting"
+note = "The work ended shortly before the trouble began, one shelf away from db-3. 'All links up' is what the team checked, and it is true."
+output = '''
+#20417  Rack B14: tidy cabling behind storage shelf        CLOSED
+Window   Mon 2025-06-09 17:00 - 18:30
+Work     Replaced 4 patch cables of storage shelf (U22-U24).
+         Re-routed the cable bundle on the left side, U18 to U26.
+Rack     U18-U19 empty, U20-U21 db-3, U22-U24 storage shelf
+Check    All links up on sw-b14-a and sw-b14-b. No alarms.
+Closed   18:24, M. Okonjo
+'''
+
+[truth]
+root_cause = "One of the two bonded links on db-3 (ens1f1) corrupts incoming frames because of a bad cable or optic, but the link stays up. The bond hashes each connection to one link, so connections placed on ens1f1 fail while the rest work. That is why only some peers lose db-3, and only until they reconnect."
+chain = [
+  "Recabling on Monday left the ens1f1 link damaged or badly seated. It has signal, but many frames arrive corrupted and are dropped.",
+  "LACP and link monitoring still see the link as up, so the bond keeps using it.",
+  "Traffic is spread by address and port, so each connection sticks to either the good or the bad link.",
+  "Peers whose connections land on the bad link time out and mark db-3 down. After a reconnect with a new port they may land on the good one, and it 'recovers'.",
+]
+fixes = [
+  "Take ens1f1 out of the bond right away, for example with 'ip link set ens1f1 down'. db-3 then runs on the good link alone and all peers recover.",
+  "Then have the data centre team reseat or replace the cable and optic, and check that the CRC counter stays still before putting the link back.",
+  "Alert on the rate of CRC errors for each port, not only on link state.",
+]
+bad_fixes = [
+  { fix = "Decommission db-3 and stream 4 TB to a new node", why = "the node is healthy, and the streaming would run over the broken link during an incident" },
+  { fix = "Raise the failure detector timeout", why = "requests on the bad link would hang for longer before the cluster routes around them" },
+  { fix = "Keep restarting Scylla on db-3", why = "it only draws new connections at random, so the problem comes back" },
+]
+lesson = "If peers disagree about whether a node is up, suspect the path and not the node. 'Link up' and a clean ping don't prove that every path works."
+spoilers = ["crc", "bad cable", "optic", "ens1f1", "one link", "corrupt", "hash"]
