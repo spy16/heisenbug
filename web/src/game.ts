@@ -15,7 +15,8 @@ export function newGame(c: Case, calm: boolean): Game {
   };
 }
 
-export const revealed = (g: Game) => new Set(g.log.flatMap((e) => (e.k === "shell" ? [e.id] : [])));
+/** Evidence the player got to see by asking. */
+export const revealed = (g: Game) => new Set(g.log.flatMap((e) => (e.k === "shell" && !e.by ? [e.id] : [])));
 
 export const answers = (g: Game) => g.log.flatMap((e) => (e.k === "you" && e.mode === "solve" ? [e.text] : []));
 

@@ -2,6 +2,7 @@ import { expect, test, vi } from "vitest";
 import { grade, leaks, nextHint, parseJson, route, transcript } from "./ai/brain";
 import { readLibrary } from "./cases";
 import { clock, metricAt, newGame, score, tick } from "./game";
+import { replay } from "./replay";
 import type { Case, Game } from "./types";
 
 const ev = (id: string, role: "key" | "supporting" | "red_herring") => ({ id, title: `Title ${id}`, command: `run ${id}`, asks: [id], role, note: "n", output: `\noutput of ${id}\n` });
@@ -95,4 +96,29 @@ test("any domain in the library works, with or without a display name", () => {
   const lib = readLibrary({ version: 1, categories: { data: "Databases" }, cases: [c, { ...c, id: "y", category: "data" }, { ...c, id: "z", category: "supply-chain" }] });
   expect(lib.categories.map((x) => x.name)).toEqual(["Databases", "Security", "Supply chain"]);
   expect(() => readLibrary({ version: 2, cases: [c] })).toThrow();
+});
+
+test("a senior goes through every key clue in order and doesn't rerun what the player has seen", () => {
+  const g = played({ status: "gave_up" });
+  g.log.push({ k: "shell", id: "two" });
+  const { who, steps } = replay(c, g);
+  const log = steps.flat();
+  expect(steps).toHaveLength(3);
+  expect(log[0]).toEqual({ k: "sys", text: `${who} joined the incident` });
+  expect(log.filter((e) => e.k === "shell")).toEqual([{ k: "shell", id: "one", by: who }]);
+  expect(steps[1]).toHaveLength(1);
+  expect(JSON.stringify(steps[1])).toContain("Title two");
+  expect(JSON.stringify(steps[2])).toContain(" rc");
+  g.log.push(...log);
+  expect(score({ ...g, status: "solved" }, c).lines).toEqual([{ label: "1 key clue never seen", points: -5 }]);
+});
+
+test("the senior never says the same thing twice or shares a name with the client", () => {
+  const long = { ...c, ticket: { from: "John, payments", body: "Help" }, evidence: Array.from({ length: 7 }, (_, i) => ev(`e${i}`, "key")) };
+  for (let i = 0; i < 50; i++) {
+    const { who, steps } = replay(long, newGame(long, false));
+    const said = steps.flat().flatMap((e) => (e.k === "senior" && !e.text.endsWith(" n") ? [e.text] : []));
+    expect(new Set(said).size).toBe(said.length);
+    expect(who).not.toBe("John");
+  }
 });

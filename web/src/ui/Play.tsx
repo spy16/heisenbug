@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { clientReply, debrief, duckReply, grade, nextHint, route } from "../ai/brain";
 import { connect } from "../ai/llm";
 import { breached, clock, hintCost, MAX_MISSES, missCost, newGame, revealed, tick } from "../game";
+import { replay } from "../replay";
 import type { Case, Entry, Game, Settings } from "../types";
 import { Avatar, Impact, Sheet, Tag } from "./bits";
 import { Debrief } from "./Debrief";
@@ -37,7 +38,7 @@ export function Play({ c, domain, saved, settings, onSave, onHome, onReplay, onS
   const [busy, setBusy] = useState<string>();
   const [failed, setFailed] = useState<{ message: string; retry: () => void }>();
   const [details, setDetails] = useState(false);
-  const [sure, setSure] = useState(false);
+  const [handing, setHanding] = useState(false);
   const llm = useMemo(() => connect(settings), [settings]);
 
   // Entries already there on arrival don't play their animation again.
@@ -80,21 +81,52 @@ export function Play({ c, domain, saved, settings, onSave, onHome, onReplay, onS
       return r.reply === "duck" ? duck : r.reply === "client" || r.evidence.length ? answer : undefined;
     });
 
-  const finish = (status: Game["status"]) => {
+  const end = (status: Game["status"]) => {
     game.status = status;
     game.endedAt = Date.now();
-    game.debriefAt = game.log.length;
-    stick.current = false;
     setMode("ask");
-    setDetails(false);
-    changed();
-    requestAnimationFrame(() => document.getElementById("debrief")?.scrollIntoView({ block: "start" }));
     debrief(llm, c, game).then((r) => {
       game.review = r;
       changed();
     }).catch(() => {
       // The personal note is a bonus: the debrief stands without it.
     });
+  };
+
+  const showDebrief = () => {
+    delete game.replay;
+    game.debriefAt = game.log.length;
+    game.log.forEach((_, i) => played.add(i));
+    stick.current = false;
+    changed();
+    requestAnimationFrame(() => document.getElementById("debrief")?.scrollIntoView({ block: "start" }));
+  };
+
+  const finish = (status: Game["status"]) => {
+    end(status);
+    showDebrief();
+  };
+
+  const typing = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(typing.current), []);
+
+  const nextStep = () => {
+    const { who, steps } = game.replay!;
+    stick.current = true;
+    setBusy(who);
+    typing.current = setTimeout(() => {
+      setBusy(undefined);
+      push(...steps.shift()!);
+    }, 700 + Math.random() * 900);
+  };
+
+  const handOver = () => {
+    setHanding(false);
+    setFailed(undefined);
+    end("gave_up");
+    game.replay = replay(c, game);
+    changed();
+    nextStep();
   };
 
   const solve = (message: string) =>
@@ -188,7 +220,7 @@ export function Play({ c, domain, saved, settings, onSave, onHome, onReplay, onS
 
   const left = c.impact.sla_minutes * 60 - game.elapsed;
   // Later messages are the chat with the duck.
-  const at = over ? (game.debriefAt ?? game.log.length) : -1;
+  const at = over && !game.replay ? (game.debriefAt ?? game.log.length) : -1;
 
   const items = [];
   let waiting = false;
@@ -197,16 +229,14 @@ export function Play({ c, domain, saved, settings, onSave, onHome, onReplay, onS
     const e = game.log[i];
     if (!e) break;
     const live = i >= old && !played.has(i);
-    items.push(<Line key={i} e={e} c={c} live={live} onDone={() => { played.add(i); redraw((n) => n + 1); }} busy={!!busy} onExplain={over ? undefined : (t) => say(`How do I read "${t}"?`, "duck")} />);
+    items.push(<Line key={i} e={e} c={c} live={live} onDone={() => { played.add(i); redraw((n) => n + 1); }} busy={!!busy} onExplain={over && !game.replay ? undefined : (t) => say(`How do I read "${t}"?`, "duck")} />);
     if (e.k === "shell" && live && c.evidence.some((x) => x.id === e.id)) {
       waiting = true;
       break;
     }
   }
 
-  const facts = (
-    <Details c={c} domain={domain} g={game} sure={sure} onGiveUp={() => (sure ? finish("gave_up") : setSure(true))} />
-  );
+  const facts = <Details c={c} domain={domain} g={game} />;
 
   return (
     <div class="play">
@@ -214,7 +244,7 @@ export function Play({ c, domain, saved, settings, onSave, onHome, onReplay, onS
         <button class="icon" aria-label="All incidents" onClick={onHome}>←</button>
         <button class="where" onClick={() => setDetails(true)}>
           <b>{c.title}</b>
-          <small>{game.log.length > 1 ? `${client}, Kit, you` : client} · tap for details</small>
+          <small>{game.log.length > 1 ? `${client}, Kit, ${game.replay ? `${game.replay.who}, ` : ""}you` : client} · tap for details</small>
         </button>
         {!game.calm && <div class={`timer ${over ? "" : left <= 0 ? "late" : left < 300 ? "soon" : ""}`} role="timer" aria-label="Time left">{clock(left)}<small>{left <= 0 ? "breached" : "SLA"}</small></div>}
         <button class="icon" aria-label="Settings" onClick={onSettings}>⚙</button>
@@ -256,11 +286,24 @@ export function Play({ c, domain, saved, settings, onSave, onHome, onReplay, onS
           <div class="tools">
             <button type="button" onClick={() => setMode("duck")}>🦆 Explain</button>
             <button type="button" disabled={!!busy} onClick={hint}>💡 Hint</button>
+            <button type="button" disabled={!!busy} onClick={() => setHanding(true)}>Give up</button>
             <button type="button" class="go" onClick={() => setMode("solve")}>Solve</button>
           </div>
         )}
+        {game.replay && (
+          <div class="tools">
+            {game.replay.steps.length > 0 && <button type="button" disabled={!!busy} onClick={showDebrief}>Skip to the answer</button>}
+            <button type="button" class="go" disabled={!!busy || waiting} onClick={game.replay.steps.length ? nextStep : showDebrief}>{game.replay.steps.length ? "Next step" : "See the debrief"}</button>
+          </div>
+        )}
       </form>
-      {details && <Sheet title="Incident" onClose={() => { setDetails(false); setSure(false); }}>{facts}</Sheet>}
+      {details && <Sheet title="Incident" onClose={() => setDetails(false)}>{facts}</Sheet>}
+      {handing && (
+        <Sheet title="Hand over the incident?" onClose={() => setHanding(false)}>
+          <p>A senior engineer joins and debugs it in front of you, one step at a time. You get no points for this one.</p>
+          <div class="row"><button class="primary" onClick={handOver}>Hand it over</button><button onClick={() => setHanding(false)}>Keep digging</button></div>
+        </Sheet>
+      )}
     </div>
   );
 }
@@ -269,8 +312,9 @@ function Line({ e, c, live, busy, onDone, onExplain }: { e: Entry; c: Case; live
   if (e.k === "sys") return <p class="sys">{e.text}</p>;
   if (e.k === "shell") {
     const ev = c.evidence.find((x) => x.id === e.id);
-    return ev ? <Message who="Kit" role="running the commands"><Terminal ev={ev} live={live} busy={busy} onDone={onDone} onExplain={onExplain && (() => onExplain(ev.title))} /></Message> : null;
+    return ev ? <Message who={e.by ?? "Kit"} role={e.by ? "senior engineer" : "running the commands"}><Terminal ev={ev} live={live} busy={busy} onDone={onDone} onExplain={onExplain && (() => onExplain(ev.title))} /></Message> : null;
   }
+  if (e.k === "senior") return <Message who={e.who} role="senior engineer"><p>{e.text}</p></Message>;
   if (e.k === "nofile") return <Message who="Kit" role="running the commands"><p>I can't get that one from here: {e.items.join("; ")}.</p></Message>;
   if (e.k === "you") return <Message who="You" mine role={e.mode === "solve" ? "answer" : e.mode === "duck" ? "to the duck" : undefined}><p>{e.text}</p></Message>;
   if (e.k === "duck") return <Message who="Duck" role="explains"><Md text={e.text} /></Message>;
@@ -298,7 +342,7 @@ function Message({ who, role, mine, children }: { who: string; role?: string; mi
   );
 }
 
-function Details({ c, domain, g, sure, onGiveUp }: { c: Case; domain: string; g: Game; sure: boolean; onGiveUp: () => void }) {
+function Details({ c, domain, g }: { c: Case; domain: string; g: Game }) {
   const seen = c.evidence.filter((e) => revealed(g).has(e.id));
   return (
     <div class="details">
@@ -311,7 +355,6 @@ function Details({ c, domain, g, sure, onGiveUp }: { c: Case; domain: string; g:
       {seen.length ? <ul>{seen.map((e) => <li>{e.title}</li>)}</ul> : <p>Nothing yet. Ask Kit to check something.</p>}
       <h3>Scoring</h3>
       <p>You start at 100. A hint costs {hintCost()}, an answer that doesn't hold {missCost()}, a key clue you never saw 5, and a breached SLA at least 10. You have {MAX_MISSES} attempts.</p>
-      {g.status === "open" && <button class="danger" onClick={onGiveUp}>{sure ? "Yes, show me the answer" : "Give up"}</button>}
     </div>
   );
 }
