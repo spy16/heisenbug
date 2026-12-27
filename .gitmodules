@@ -1,3 +1,0 @@
-[submodule "cases"]
-	path = cases
-	url = https://github.com/spy16/heisenbug-cases.git
